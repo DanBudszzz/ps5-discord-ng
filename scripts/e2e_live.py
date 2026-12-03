@@ -411,6 +411,8 @@ def main() -> int:
     (outdir / "discord-ng.log").write_text(log_text, encoding="utf-8")
     (outdir / "status.jsonl").write_text(
         "\n".join(json.dumps(s) for s in samples) + "\n", encoding="utf-8")
+    (outdir / "final_status.json").write_text(
+        json.dumps(st_final, indent=2) + "\n", encoding="utf-8")
 
     if not args.no_stop:
         http(args.host, "/api/stop", method="POST")
@@ -424,13 +426,20 @@ def main() -> int:
     def snap_ok(s):
         return bool(s and s.get("ok") and (s.get("deferred") or not s.get("black")))
 
+    if args.no_decode:
+        first_label = "first IDR keyframe captured (decode deferred)"
+        second_label = "second IDR keyframe captured (decode deferred)"
+    else:
+        first_label = "first decoded frame is not black"
+        second_label = "second decoded frame is not black"
+
     checks = {
         "engine reachable": True,
         "in a Discord voice channel": bool(st_final.get("in_voice")),
         "stream produced video frames": frames >= 10,
         "stream produced keyframes": kf >= 1,
-        "first decoded frame is not black": snap_ok(snaps[0] if snaps else None),
-        "second decoded frame is not black": snap_ok(snaps[1] if len(snaps) > 1 else None),
+        first_label: snap_ok(snaps[0] if snaps else None),
+        second_label: snap_ok(snaps[1] if len(snaps) > 1 else None),
         "audio packets flowing": audio >= 10 or args.allow_no_audio,
         "captured game audio is not silent": audio_peak > 0.002 or args.allow_no_audio,
         "no stream error": st_final.get("state") != "error",

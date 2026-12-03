@@ -82,6 +82,14 @@ It uploads `out/ps5-discord-ng.elf`, waits for the new build and a Discord voice
 
 On a machine without `ffmpeg`, Pillow or Chromium (for example a tester's laptop), add `--no-decode --no-ui-shot`: the harness still verifies firmware, voice, frame/keyframe counters and audio levels, and saves the raw IDR keyframes (`ps5_frame_*.h264`) to be decoded and inspected on the analysis host.
 
+The analysis host then runs:
+
+```bash
+python3 scripts/analyze_artifact.py artifacts/<utc>-<preset>
+```
+
+It decodes the raw IDRs with `ffmpeg`, checks brightness and frame-to-frame motion without Pillow, reads `final_status.json` and `discord-ng.log`, and prints the same PASS/FAIL verdict. This is the supported way to validate a console you cannot reach directly — the tester only needs Python 3.
+
 ## Troubleshooting
 
 > [!IMPORTANT]

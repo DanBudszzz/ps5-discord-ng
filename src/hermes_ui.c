@@ -434,7 +434,8 @@ void hermes_ui_poll(pid_t shell_pid, fn_remote_read_t r_read, fn_remote_write_t 
                         }
                     } else if (rc == 0) {
                         add_skip_hash(shell_pid, r_read, r_write, shash);
-                        slog("[hermes_ui] skipped non-AC HBC (hash=%s, len=%u)\n", hstr, flen);
+                        slog("[hermes_ui] skipped non-AC HBC (hash=%s, len=%u, %s)\n",
+                             hstr, flen, msg);
                     } else {
                         add_skip_hash(shell_pid, r_read, r_write, shash);
                         slog("[hermes_ui] WARN: NPXS40036 dynamic patch failed (hash=%s, len=%u): %s\n",

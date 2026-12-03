@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,8 +153,21 @@ static void send_file(int fd, const char *ctype, const char *path) {
     fclose(f);
 }
 
-static int g_preset_idx = 3; /* default: 3 = 1080p60 */
-static const struct { uint32_t w, h, fps, bps; } G_PRESETS[4] = {
+/* SceShellUI's pid is written to the state file by main.c. Reading it here keeps
+ * this module independent of main.c's globals. */
+static pid_t shell_pid_from_state(void) {
+    FILE *f = fopen("/data/discord-ng/state.txt", "r");
+    if (!f) return -1;
+    char line[128];
+    pid_t pid = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "shell_pid=%d", &pid) == 1) break;
+    }
+    fclose(f);
+    return pid;
+}
+
+static int g_preset_idx = 3; /* default: 3 = 1080p60 */static const struct { uint32_t w, h, fps, bps; } G_PRESETS[4] = {
     { 1280,  720, 30,  5000000 },
     { 1280,  720, 60,  8000000 },
     { 1920, 1080, 30,  8000000 },
@@ -288,6 +302,21 @@ static void handle_client(int cfd) {
     } else if (strncmp(path, "/api/stop", 9) == 0) {
         stream_gw_request_stop();
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
+    } else if (strcmp(path, "/api/reload-ui") == 0) {
+        /* Force SceShellUI to restart so Hermes re-evaluates NPXS40036 through
+         * the hook. This is the no-sign-out-button equivalent; the resident
+         * watcher reinstalls the hook on the new pid. */
+        pid_t sp = shell_pid_from_state();
+        char resp[64];
+        if (sp > 0 && kill(sp, SIGKILL) == 0) {
+            slog("[http] POST /api/reload-ui -> SIGKILL SceShellUI pid=%d (watcher will reinstall)\n",
+                 (int)sp);
+            int rlen = snprintf(resp, sizeof(resp), "{\"ok\":true,\"pid\":%d}", (int)sp);
+            send_http(cfd, 200, "application/json", resp, (size_t)rlen);
+        } else {
+            slog("[http] POST /api/reload-ui failed (pid=%d errno=%d)\n", (int)sp, errno);
+            send_http(cfd, 503, "application/json", "{\"ok\":false}", 12);
+        }
     } else if (strncmp(path, "/api/keyframe", 13) == 0) {
         stream_gw_request_keyframe();
         send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);

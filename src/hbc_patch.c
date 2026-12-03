@@ -482,6 +482,11 @@ int hbc_patch_voice_chat(const uint8_t *src, size_t src_len,
     int id_exit = find_ascii_string_id(src, &H, &S, "exit-party-cta-button");
     int id_opt  = find_ascii_string_id(src, &H, &S, "option-cta-button");
     if (id_rtc < 0 || id_exit < 0 || id_opt < 0) {
+        /* Not NPXS40036. Record which probes missed: on older firmware the
+         * action-cards bundle can use different component names, and this line
+         * is the only way to tell that apart from an unrelated HBC. */
+        if (err_buf) snprintf(err_buf, err_cap, "rtc=%d exit=%d opt=%d",
+                             id_rtc >= 0, id_exit >= 0, id_opt >= 0);
         return 0; /* Valid HBC, just not NPXS40036 */
     }
 

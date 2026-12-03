@@ -293,6 +293,11 @@ static void *video_pump_thread(void *arg) {
         int is_kf = 0;
         uint64_t pts_us = 0;
         int n = stream_avcap_read_video(m->cap, raw, raw_cap, &is_kf, &pts_us);
+        if (n == STREAM_AVCAP_NOTHING) {
+            /* 0x81950002: encoder has nothing yet — poll again, do not pause or cut. */
+            usleep(1000);
+            continue;
+        }
         if (n == 0) {
             /* Privacy-guarded / PS5 Home screen (0x8195000e): auto-pause after 500ms */
             uint64_t t_now = now_ms();
@@ -379,7 +384,10 @@ static void *audio_pump_thread(void *arg) {
             slog("[audio] ReadAudio/Opus ended (%d)\n", n);
             break;
         }
-        if (n == 0) continue;
+        if (n == 0) {
+            usleep(1000);
+            continue;
+        }
 
         size_t out_len = 0;
         int drc = stream_dave_encrypt(m->dave, 0, m->audio_ssrc,
@@ -428,19 +436,29 @@ static void *stream_session_thread(void *arg) {
     cfg        = g_req_cfg;
     pthread_mutex_unlock(&g_mtx);
 
-    /* Parse endpoint host[:port] */
+    /* Discord's STREAM_SERVER_UPDATE endpoint is host[:port][/path]. The path is
+     * part of the stream server URL (dcord requests wss://<endpoint>/?v=8), so keep
+     * it: dropping it makes the server answer 404 and the live never starts. */
     std::string host = endpoint;
     uint16_t port = 443;
-    auto colon = host.rfind(':');
+    std::string path = "/";
+    auto slash = host.find('/');
+    std::string authority = host.substr(0, slash);
+    if (slash != std::string::npos) path = host.substr(slash);
+    auto colon = authority.rfind(':');
     if (colon != std::string::npos) {
-        port = (uint16_t)atoi(host.c_str() + colon + 1);
-        host = host.substr(0, colon);
+        port = (uint16_t)atoi(authority.c_str() + colon + 1);
+        host = authority.substr(0, colon);
+    } else {
+        host = authority;
     }
+    if (path.empty() || path.back() != '/') path += '/';
+    path += "?v=8";
 
-    slog("[stream] connecting to wss://%s:%u/?v=8 (server_id=%s chan=%s)\n",
-         host.c_str(), (unsigned)port, server_id.c_str(), channel_id.c_str());
+    slog("[stream] connecting to wss://%s:%u%s (server_id=%s chan=%s)\n",
+         host.c_str(), (unsigned)port, path.c_str(), server_id.c_str(), channel_id.c_str());
 
-    stream_ws_t *vws = stream_ws_connect(host.c_str(), port, "/?v=8");
+    stream_ws_t *vws = stream_ws_connect(host.c_str(), port, path.c_str());
     if (!vws) {
         pthread_mutex_lock(&g_mtx);
         g_st.state = STREAM_STATE_ERROR;

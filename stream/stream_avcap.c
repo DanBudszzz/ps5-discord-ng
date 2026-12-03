@@ -3,8 +3,11 @@
 
 #include <opus/opus.h>
 #include <ps5/kernel.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern int sceKernelLoadStartModule(const char *path, size_t args, const void *argp,
@@ -26,15 +29,26 @@ typedef int (*fn_get_non_vcl2_t)(const void *req28, void *out1a8);
 typedef int (*fn_read_video_t)(uint64_t handle, void *buf, uint64_t cap, void *info70, int flags);
 typedef int (*fn_read_audio_t)(uint64_t handle, void *buf, uint64_t cap, void *info10, int flags);
 typedef int (*fn_req_keyframe_t)(uint64_t handle);
+typedef int (*fn_enable_scan_t)(void);
+typedef int (*fn_set_bitrate_t)(uint64_t handle, const void *params);
+/* 13.60-only internals of libSceAvcap2 (offsets from its image, see dcord #13). */
+typedef int (*fn_buf_query_t)(const void *in, void *out1, void *out2);
+typedef int (*fn_stream_buf_t)(uint64_t handle, void *out_ptr, void *out_size);
 
 typedef int (*fn_ra_slot_t)(uint32_t fid, uint32_t *slot, uint32_t *x);
 typedef int (*fn_ra_change_state_t)(uint32_t fid, const char *state, uint32_t arg3, uint32_t pid);
 
 #define RA_FID_SCREEN_SHARE 165u /* 0xa5: SCE_RESOURCE_ARBITRATOR_FEATURE_ID_SCREEN_SHARE */
 
+/* libSceAvcap2 13.60 internals the encoder service sits behind (offsets read from its image). */
+#define AVCAP2_QUERY_BUFFERS  0x1b90
+#define AVCAP2_STREAM_BUFFER  0x1dc0
+
 static struct {
     int loaded;
-    int is_1360;
+    int is_1360;     /* 13.60+ parameter-block layout */
+    int needs_delta; /* 13.40+ shifted 13.00-style layout */
+    intptr_t lib_base;
     fn_init_t          Initialize;
     fn_term_t          Terminate;
     fn_get_support_t   GetSupportInformation;
@@ -51,9 +65,19 @@ static struct {
     fn_read_video_t    ReadVideo;
     fn_read_audio_t    ReadAudio;
     fn_req_keyframe_t  RequestKeyFrame;
+    fn_enable_scan_t   EnableScanInEncode;
+    fn_set_bitrate_t   SetVideoBitrate;
+    fn_buf_query_t     QueryBuffers;
+    fn_stream_buf_t    StreamBuffer;
     fn_ra_slot_t         ra_slot;
     fn_ra_change_state_t ra_change_state;
 } g_av;
+
+/* Acceptance-test snapshot: the video pump asks for the next IDR and this writes it
+ * to the path with SPS/PPS prepended, so the host can decode a real frame. */
+static pthread_mutex_t g_snap_mtx = PTHREAD_MUTEX_INITIALIZER;
+static char g_snap_path[256];
+static int  g_snap_pending;
 
 struct stream_avcap {
     stream_avcap_cfg_t cfg;
@@ -94,8 +118,10 @@ int stream_avcap_global_init(void) {
 
     uint32_t fw_raw = kernel_get_fw_version();
     uint32_t fw_hi = (fw_raw >> 16) & 0xffff;
-    g_av.is_1360 = (fw_hi >= 0x1340);
-    slog("[avcap] fw=%#x is_1360=%d pid=%d\n", fw_raw, g_av.is_1360, (int)getpid());
+    g_av.needs_delta = (fw_hi >= 0x1340);
+    g_av.is_1360 = (fw_hi >= 0x1360);
+    slog("[avcap] fw=%#x is_1360=%d needs_delta=%d pid=%d\n",
+         fw_raw, g_av.is_1360, g_av.needs_delta, (int)getpid());
 
     int res = 0;
     pid_t me = getpid();
@@ -137,9 +163,199 @@ int stream_avcap_global_init(void) {
     R(RequestKeyFrame,             "YaXDckFygvw");
     #undef R
 
+    /* Optional 13.60 entry points and the library base needed for its two internal helpers. */
+    g_av.EnableScanInEncode = (fn_enable_scan_t)kernel_dynlib_resolve(me, (uint32_t)h, "HrGLkn9o4MY");
+    g_av.SetVideoBitrate    = (fn_set_bitrate_t)kernel_dynlib_resolve(me, (uint32_t)h, "iy6ZcsdeoMk");
+    if (g_av.is_1360) {
+        uint32_t hm = 0;
+        if (kernel_dynlib_handle(me, "libSceAvcap2.sprx", &hm) == 0)
+            g_av.lib_base = kernel_dynlib_mapbase_addr(me, hm);
+        if (g_av.lib_base > 0) {
+            g_av.QueryBuffers = (fn_buf_query_t)(void *)(g_av.lib_base + AVCAP2_QUERY_BUFFERS);
+            g_av.StreamBuffer = (fn_stream_buf_t)(void *)(g_av.lib_base + AVCAP2_STREAM_BUFFER);
+        }
+        slog("[avcap] 13.60 lib=%p scan=%p bitrate=%p qbuf=%p sbuf=%p\n",
+             (void *)g_av.lib_base, (void *)g_av.EnableScanInEncode,
+             (void *)g_av.SetVideoBitrate, (void *)g_av.QueryBuffers, (void *)g_av.StreamBuffer);
+    }
+
+    if (!g_av.EnableScanInEncode) slog("[avcap] EnableScanInEncode not resolved (continuing)\n");
+
     g_av.loaded = 1;
     slog("[avcap] resolved all libSceAvcap2 + ResourceArbitrator NIDs\n");
     return 0;
+}
+
+/* ---- 13.60 parameter block (ported from dcord #13 / Booskazed community) ----------------
+ * SceRemotePlay builds this 0x2e8-byte block for libSceAvcap2 13.60. Offsets are the block's
+ * own: dcord keeps the leading 8-byte output slot in front of its array, but this code passes
+ * the block pointer straight to OpenVideo, so every dcord offset is shifted down by 8 here.
+ */
+static void build_block_1360(uint8_t *p, const stream_avcap_cfg_t *cfg, uint32_t mode,
+                             uint32_t feature, const uint8_t *buf1, const uint8_t *buf2) {
+    const uint32_t res_code = (cfg->height >= 1080) ? 4u : 3u;
+    const uint32_t fps_flag = (cfg->fps >= 60) ? 1u : 0u;
+    const uint32_t fps_num  = (cfg->fps >= 60) ? 60u : 30u;
+    const uint32_t bps      = cfg->bitrate ? cfg->bitrate : 5000000u;
+    const uint32_t kbps     = bps / 1000u;
+    const uint32_t per_frame = (uint32_t)(((uint64_t)bps * 1001ULL) /
+                                          ((uint64_t)fps_num * 1000ULL));
+    uint32_t budget = (uint32_t)(((uint64_t)(0x3c000u / fps_num) * 0x4444445ULL) >> 32);
+    const float divided = (float)bps / 1.12f;
+    uint32_t first  = (uint32_t)(kbps * 0.262  + 1129.9);
+    uint32_t second = (uint32_t)(kbps * 0.2103 + 554.98);
+    if (budget > 0xffffu) budget = 0xffffu;
+    if (first  > 8192u) first  = 8192u;
+    if (second > 8192u) second = 8192u;
+
+    memset(p, 0, 0x2e8);
+    put64(p + 0x000, 0x2e8);
+    put64(p + 0x008, 0x28);
+    put32(p + 0x014, 2);              /* encoder variant SceRemotePlay configures */
+    put32(p + 0x018, res_code);
+    put32(p + 0x01c, fps_flag);
+    put32(p + 0x028, feature);
+    put64(p + 0x030, 0x58); put64(p + 0x038, 0x18);
+    p[0x040] = 1; put32(p + 0x044, budget); put32(p + 0x048, 1); put32(p + 0x04c, 8192);
+    put64(p + 0x050, 0x10); p[0x058] = 1; put32(p + 0x05c, 9);
+    put64(p + 0x060, 0x18); p[0x068] = 1;
+    put64(p + 0x088, 0x30);
+    put64(p + 0x0b8, 0xe8); put64(p + 0x0c0, 0x20);
+    put32(p + 0x0c8, (uint32_t)divided);
+    put32(p + 0x0cc, bps);
+    put32(p + 0x0d0, per_frame);
+    put32(p + 0x0d4, 0x23);           /* the word that makes 13.60 accept the block */
+    put32(p + 0x0d8, 0x33);
+    put64(p + 0x0e0, 0x20);
+    p[0x0e8] = 1;
+    put32(p + 0x0ec, first); put32(p + 0x0f0, second); put32(p + 0x0f4, budget);
+    put32(p + 0x0f8, 1); put32(p + 0x0fc, 8192);
+    put64(p + 0x100, 0x20); p[0x108] = 1; put32(p + 0x10c, per_frame >> 3);
+    put64(p + 0x120, 0x18); p[0x128] = 1; put32(p + 0x12c, 0x19); put32(p + 0x130, fps_num);
+    put64(p + 0x188, 0x10);
+    if (buf1 && buf2) {
+        put64(p + 0x1a0, 0x50); put32(p + 0x1a8, 1);
+        memcpy(p + 0x1b0, buf1, 0x20);
+        memcpy(p + 0x1d0, buf2, 0x20);
+    }
+    put64(p + 0x1f0, 0xf8); put64(p + 0x1f8, 0x28);
+    put32(p + 0x20c, 384); put32(p + 0x210, 352); put32(p + 0x214, 512);
+    put64(p + 0x218, 278528);
+    put64(p + 0x220, 0x88);
+    /* 0x238 / 0x23c stay 0.0: that is what a running SceRemotePlay session holds. */
+    put32(p + 0x2a8, mode);
+    put32(p + 0x2ac, 2);
+    put64(p + 0x2b0, 0x10); put32(p + 0x2b8, 1); p[0x2bc] = 1;
+    put64(p + 0x2c0, 0x10); p[0x2c8] = 1;
+    put32(p + 0x2cc, fps_num == 30 ? 0x37u : 0x6eu);
+}
+
+/* The two 0x20-byte buffer descriptors the 13.60 service hands back for this block. */
+static int avcap_query_buffers(uint8_t out1[0x20], uint8_t out2[0x20],
+                               const stream_avcap_cfg_t *cfg, uint32_t mode, uint32_t feature) {
+    if (!g_av.QueryBuffers) return -1;
+    uint8_t blk[0x2e8], in[0x90];
+    memset(out1, 0, 0x20);
+    memset(out2, 0, 0x20);
+    build_block_1360(blk, cfg, mode, feature, NULL, NULL);
+    memset(in, 0, sizeof(in));
+    put64(in, 0x90);
+    memcpy(in + 8, blk + 0x08, 0x80);
+    int rc = g_av.QueryBuffers(in, out1, out2);
+    slog("[avcap] 13.60 buffer query -> %#x\n", rc);
+    return rc >= 0 ? 0 : -1;
+}
+
+/* Fill the encoder's stream buffer with 0x80 before Start, as SceRemotePlay does. */
+static void avcap_prepare_stream_buffer(uint64_t handle) {
+    if (!g_av.StreamBuffer || !handle) return;
+    uint8_t out[16];
+    memset(out, 0, sizeof(out));
+    int rc = g_av.StreamBuffer(handle, out, out + 8);
+    if (rc < 0) {
+        slog("[avcap] 13.60 stream buffer getter -> %#x\n", rc);
+        return;
+    }
+    uint64_t ptr = 0, size = 0;
+    memcpy(&ptr, out, 8);
+    memcpy(&size, out + 8, 8);
+    if (!ptr || !size || size > (64u << 20)) {
+        slog("[avcap] 13.60 stream buffer ptr=%#lx size=%llu (skipped)\n",
+             (unsigned long)ptr, (unsigned long long)size);
+        return;
+    }
+    memset((void *)(uintptr_t)ptr, 0x80, (size_t)size);
+    slog("[avcap] 13.60 stream buffer filled %llu bytes at %#lx\n",
+         (unsigned long long)size, (unsigned long)ptr);
+}
+
+/* Open + Start on 13.60 the way SceRemotePlay does: service buffers, stream-buffer fill,
+ * no bitrate call for the first tries. Closes and reopens when Start is refused. */
+static int open_video_1360(stream_avcap_t *c, uint32_t mode, uint32_t feature) {
+    const stream_avcap_cfg_t *cfg = &c->cfg;
+    uint8_t blk[0x2e8], buf1[0x20], buf2[0x20];
+    const int have_bufs = (avcap_query_buffers(buf1, buf2, cfg, mode, feature) == 0);
+
+    if (g_av.EnableScanInEncode) {
+        int s = g_av.EnableScanInEncode();
+        slog("[avcap] 13.60 EnableScanInEncode -> %#x\n", s);
+    }
+
+    int rc = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        const int use_bufs = (pass == 0 && have_bufs);
+        if (pass == 1 && !have_bufs) break;
+        build_block_1360(blk, cfg, mode, feature,
+                         use_bufs ? buf1 : NULL, use_bufs ? buf2 : NULL);
+        rc = g_av.OpenVideo(&c->vh, blk, 0);
+        slog("[avcap] 13.60 OpenVideo(%s) %ux%u@%u %u bps -> %#x\n",
+             use_bufs ? "service buffers" : "no buffers",
+             cfg->width, cfg->height, cfg->fps, cfg->bitrate, rc);
+        if (rc >= 0) break;
+    }
+    if (rc < 0) goto out;
+
+    avcap_prepare_stream_buffer(c->vh);
+
+    for (unsigned attempt = 0; attempt < 6; attempt++) {
+        if (attempt >= 3 && g_av.SetVideoBitrate) {
+            uint8_t rate[16];
+            memset(rate, 0, sizeof(rate));
+            put64(rate, 16);
+            put32(rate + 8, cfg->bitrate);
+            put32(rate + 12, cfg->bitrate);
+            slog("[avcap] 13.60 SetVideoBitrate -> %#x\n",
+                 g_av.SetVideoBitrate(c->vh, rate));
+        }
+        rc = g_av.Start(c->vh);
+        slog("[avcap] 13.60 Start try %u -> %#x\n", attempt + 1, rc);
+        if (rc >= 0) {
+            c->v_started = 1;
+            goto out;
+        }
+        if (attempt + 1 >= 6) break;
+        g_av.Close(c->vh);
+        c->vh = 0;
+        usleep(250000);
+        for (int pass = 0; pass < 2; pass++) {
+            const int use_bufs = (pass == 0 && have_bufs);
+            if (pass == 1 && !have_bufs) break;
+            build_block_1360(blk, cfg, mode, feature,
+                             use_bufs ? buf1 : NULL, use_bufs ? buf2 : NULL);
+            rc = g_av.OpenVideo(&c->vh, blk, 0);
+            slog("[avcap] 13.60 reopen(%s) -> %#x\n",
+                 use_bufs ? "service buffers" : "no buffers", rc);
+            if (rc >= 0) break;
+        }
+        if (rc < 0) goto out;
+        avcap_prepare_stream_buffer(c->vh);
+    }
+out:
+    if (rc < 0) {
+        if (c->vh) { g_av.Close(c->vh); c->vh = 0; }
+        c->v_started = 0;
+    }
+    return rc;
 }
 
 stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
@@ -149,7 +365,7 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
     if (!c) return NULL;
     c->cfg = *cfg;
 
-    const int delta = g_av.is_1360 ? 8 : 0;
+    const int delta = g_av.needs_delta ? 8 : 0;
     const uint32_t res_code = (cfg->height >= 1080) ? 4u : 3u; /* 3=1280x720, 4=1920x1080 */
     const uint32_t fps_code = (cfg->fps >= 60) ? 1u : 0u;      /* 0=30fps, 1=60fps */
     const uint32_t fps_num  = (cfg->fps >= 60) ? 60u : 30u;
@@ -204,6 +420,12 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         slog("[avcap] SPS=%zu B PPS=%zu B\n", c->sps_len, c->pps_len);
     }
 
+    int video_ok = 0;
+    if (g_av.is_1360) {
+        if (open_video_1360(c, vout_mode, RA_FID_SCREEN_SHARE) >= 0) video_ok = 1;
+        else slog("[avcap] 13.60 path failed; trying the legacy block\n");
+    }
+    if (!video_ok) {
     /* Query & allocate encoder memory */
     uint8_t q[0x90];
     memset(q, 0, sizeof(q));
@@ -294,15 +516,17 @@ stream_avcap_t *stream_avcap_open(const stream_avcap_cfg_t *cfg) {
         goto fail;
     }
     c->v_started = 1;
+    }
     g_av.RequestKeyFrame(c->vh);
 
-    /* OpenAudio: profile 5 (share ring), format 0 (48kHz stereo float32 PCM) */
+    /* OpenAudio: 48 kHz stereo float32 from the game/system mix. The block matches
+     * BlueV's working avcap_library.cpp (channels @0x14, device @0x1c); the old
+     * profile/format block fails with 0x81950008 ("session ended") on 11.60. */
     uint8_t ap[0x38] = {0};
     put64(ap + 0x00, 0x38);
     put64(ap + 0x08, 0x18);
-    put32(ap + 0x10, 0);
-    put32(ap + 0x14, 5);
-    put32(ap + 0x18, 0);
+    put32(ap + 0x14, 2);             /* channels */
+    put32(ap + 0x1c, 0xffffffffu);   /* device */
     rc = g_av.OpenAudio(&c->ah, ap, 0);
     if (rc >= 0) {
         rc = g_av.Start(c->ah);
@@ -363,6 +587,14 @@ void stream_avcap_request_keyframe(stream_avcap_t *c) {
     }
 }
 
+void stream_avcap_request_snapshot(const char *path) {
+    if (!path || !path[0]) return;
+    pthread_mutex_lock(&g_snap_mtx);
+    snprintf(g_snap_path, sizeof(g_snap_path), "%s", path);
+    g_snap_pending = 1;
+    pthread_mutex_unlock(&g_snap_mtx);
+}
+
 static int starts_with_sps(const uint8_t *buf, size_t len) {
     if (len < 5) return 0;
     if (buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 1)
@@ -381,6 +613,10 @@ int stream_avcap_read_video(stream_avcap_t *c,
     if (n == (int)0x8195000e) {
         /* Privacy guard / blocked screen frame: skip without dying */
         return 0;
+    }
+    if (n == (int)0x81950002) {
+        /* "Nothing to read yet": dcord re-reads instead of cutting a healthy live. */
+        return STREAM_AVCAP_NOTHING;
     }
     if (n < 0) return n;
 
@@ -404,17 +640,78 @@ int stream_avcap_read_video(stream_avcap_t *c,
     }
     if (pos + (size_t)n > out_cap) return -1;
     memcpy(out + pos, c->vbuf, (size_t)n);
-    return (int)(pos + (size_t)n);
+    size_t total = pos + (size_t)n;
+
+    if (key) {
+        char spath[256];
+        int snap = 0;
+        pthread_mutex_lock(&g_snap_mtx);
+        if (g_snap_pending) {
+            snap = 1;
+            memcpy(spath, g_snap_path, sizeof(spath));
+            g_snap_pending = 0;
+        }
+        pthread_mutex_unlock(&g_snap_mtx);
+        if (snap) {
+            FILE *f = fopen(spath, "wb");
+            if (f) {
+                size_t w = fwrite(out, 1, total, f);
+                fclose(f);
+                slog("[avcap] snapshot IDR %zu B -> %s\n", w, spath);
+            } else {
+                slog("[avcap] snapshot open(%s) failed\n", spath);
+            }
+        }
+    }
+
+    return (int)total;
 }
 
 int stream_avcap_read_audio_opus(stream_avcap_t *c,
                                  uint8_t *out, size_t out_cap) {
     if (!c || !c->a_started || !c->opus) return -1;
+    static int ended_logged;
+    static uint64_t last_level_ms;
 
     while (c->pcm_frames < 960) {
         uint8_t ainfo[0x10] = {0};
-        int n = g_av.ReadAudio(c->ah, c->abuf, c->acap, ainfo, 0 /* blocking */);
+        int n = g_av.ReadAudio(c->ah, c->abuf, c->acap, ainfo, 1 /* non-blocking, like BlueV */);
+        if (n == (int)0x81950002 || n == (int)0x81950004) {
+            /* nothing new yet / ring overrun: keep what is buffered, try again next tick */
+            return 0;
+        }
+        if (n == (int)0x81950008) {
+            /* session ended (game closed / capture torn down): video keeps running */
+            if (!ended_logged) {
+                slog("[avcap] audio session ended; continuing video-only\n");
+                ended_logged = 1;
+            }
+            return 0;
+        }
         if (n < 0) return n;
+        if (n == 0) return 0; /* non-blocking read: nothing this tick */
+        if (n > 0) ended_logged = 0;
+
+        /* Once a second, log the actual PCM level. Packet counters alone cannot tell
+         * a real game mix from encoded silence. */
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+        if (now - last_level_ms >= 1000u) {
+            const float *pcm = (const float *)c->abuf;
+            size_t nsamp = (size_t)n / sizeof(float);
+            float peak = 0.0f;
+            double mean_abs = 0.0;
+            for (size_t i = 0; i < nsamp; i++) {
+                float a = pcm[i] < 0.0f ? -pcm[i] : pcm[i];
+                if (a > peak) peak = a;
+                mean_abs += (double)a;
+            }
+            if (nsamp) mean_abs /= (double)nsamp;
+            slog("[audio] pcm peak=%.4f mean_abs=%.4f samples=%zu\n",
+                 peak, mean_abs, nsamp);
+            last_level_ms = now;
+        }
         size_t got_frames = (size_t)n / (2 * sizeof(float));
         if (c->pcm_frames + got_frames > 4096) {
             /* Drop oldest to avoid overflow */

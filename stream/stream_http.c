@@ -1,4 +1,5 @@
 #include "stream_http.h"
+#include "stream_avcap.h"
 #include "stream_gw.h"
 #include "stream_log.h"
 #include "version.h"
@@ -115,6 +116,42 @@ static void send_http(int fd, int code, const char *ctype, const char *body, siz
     if (blen > 0) send(fd, body, blen, 0);
 }
 
+static void send_file(int fd, const char *ctype, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        send_http(fd, 404, "text/plain", "Not captured yet.\n", 19);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) {
+        fclose(f);
+        send_http(fd, 404, "text/plain", "Empty.\n", 7);
+        return;
+    }
+    char hdr[320];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %ld\r\n"
+        "Cache-Control: no-store\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n", ctype, sz);
+    send(fd, hdr, (size_t)hlen, 0);
+    char buf[16384];
+    size_t got;
+    while ((got = fread(buf, 1, sizeof(buf), f)) > 0) {
+        size_t sent = 0;
+        while (sent < got) {
+            ssize_t w = send(fd, buf + sent, got - sent, 0);
+            if (w <= 0) { fclose(f); return; }
+            sent += (size_t)w;
+        }
+    }
+    fclose(f);
+}
+
 static int g_preset_idx = 3; /* default: 3 = 1080p60 */
 static const struct { uint32_t w, h, fps, bps; } G_PRESETS[4] = {
     { 1280,  720, 30,  5000000 },
@@ -181,12 +218,19 @@ static void handle_client(int cfd) {
             }
             fclose(lf);
         }
+    } else if (strcmp(path, "/api/snapshot.h264") == 0) {
+        send_file(cfd, "video/h264", "/data/discord-ng/snapshot.h264");
+    } else if (strcmp(path, "/api/snapshot") == 0) {
+        unlink("/data/discord-ng/snapshot.h264"); /* stale frame must not be served */
+        stream_avcap_request_snapshot("/data/discord-ng/snapshot.h264");
+        stream_gw_request_keyframe();
+        send_http(cfd, 200, "application/json", "{\"ok\":true}", 11);
     } else if (strcmp(path, "/api/status") == 0) {
         stream_status_t st;
         stream_gw_get_status(&st);
         char json_buf[1280];
         int jlen = snprintf(json_buf, sizeof(json_buf),
-            "{\"version\":\"%s\",\"gw_connected\":%s,\"username\":\"%s\",\"user_id\":\"%s\","
+            "{\"version\":\"%s\",\"build\":\"%s\",\"gw_connected\":%s,\"username\":\"%s\",\"user_id\":\"%s\","
             "\"guild_id\":\"%s\",\"channel_id\":\"%s\",\"in_voice\":%s,"
             "\"game_title_id\":\"%s\",\"game_title\":\"%s\","
             "\"state\":\"%s\",\"paused\":%s,\"preset\":%d,\"last_error\":\"%s\","
@@ -195,7 +239,7 @@ static void handle_client(int cfd) {
             "\"video_frames\":%llu,\"video_keyframes\":%llu,\"video_bytes\":%llu,"
             "\"audio_packets\":%llu,\"audio_bytes\":%llu,"
             "\"live_video_kbps\":%u,\"live_fps\":%u}",
-            DNG_VERSION_FULL, st.gw_connected ? "true" : "false", st.username, st.user_id,
+            DNG_VERSION_FULL, DNG_BUILD_ID, st.gw_connected ? "true" : "false", st.username, st.user_id,
             st.guild_id, st.channel_id, st.in_voice ? "true" : "false",
             st.game_title_id, st.game_title,
             state_str(st.state), st.paused ? "true" : "false", g_preset_idx, st.last_error,

@@ -3,6 +3,10 @@
 
 #define DNG_VERSION "26.12.2c-beta"
 
+#ifndef DNG_BUILD_ID
+#define DNG_BUILD_ID __DATE__ " " __TIME__
+#endif
+
 #ifndef DNG_GIT_SHA
 #define DNG_GIT_SHA "dev"
 #endif

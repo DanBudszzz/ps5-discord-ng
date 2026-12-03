@@ -14,6 +14,10 @@ typedef struct stream_avcap_cfg {
 
 typedef struct stream_avcap stream_avcap_t;
 
+/* Returned by stream_avcap_read_video() when libSceAvcap2 answers 0x81950002 ("nothing to
+ * read yet"). It is transient; the caller should poll again instead of ending the stream. */
+#define STREAM_AVCAP_NOTHING (-0x1004)
+
 /* Resolve libSceAvcap2 + libSceResourceArbitrator once per process. */
 int stream_avcap_global_init(void);
 
@@ -25,6 +29,9 @@ void stream_avcap_close(stream_avcap_t *cap);
 
 /* Request an immediate IDR keyframe from the HW encoder. */
 void stream_avcap_request_keyframe(stream_avcap_t *cap);
+
+/* Debug/acceptance: write the next IDR (Annex-B, SPS/PPS included) to path. */
+void stream_avcap_request_snapshot(const char *path);
 
 /* Blocking read of one Annex-B H.264 frame (SPS+PPS auto-prepended before IDR).
  * Returns frame length in bytes, 0 on privacy-guard skip, or <0 on fatal error.

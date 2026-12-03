@@ -57,7 +57,7 @@ There is nothing else to install: `ps5-discord-ng.elf` patches `SceShellUI` and 
 | Firmware | Game Base Voice (No-PSN + DAVE) | Native Voice Chat Panel Go Live (1080p60) | Status |
 | :--- | :--- | :--- | :--- |
 | **11.20** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
-| **11.60** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
+| **11.60** | Offsets verified | Dynamic on-console HBC patcher | Voice + 1080p60 Go Live verified on-console (2026-12-03): decodable H.264, moving frames, non-silent Opus. |
 | **12.00** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
 | **12.20** | Verified | Verified | Verified on-console. |
 | **12.40** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
@@ -66,9 +66,21 @@ There is nothing else to install: `ps5-discord-ng.elf` patches `SceShellUI` and 
 | **13.20** | Verified | Verified | Verified on-console. |
 | **13.40** | Verified | Verified | Verified on-console. |
 | **13.42** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
-| **13.60** | Verified | Dynamic on-console HBC patcher | Voice + Go Live engine verified on-console. |
+| **13.60** | Verified | Dynamic on-console HBC patcher | Voice verified. New 13.60 capture block ported from the working recipe; on-console Go Live validation pending. |
 
 On any unsupported firmware, `ps5-discord-ng.elf` aborts cleanly without patching any process.
+
+### Acceptance harness
+
+`scripts/e2e_live.py` runs the whole check and leaves evidence on disk:
+
+```bash
+python3 scripts/e2e_live.py --host <ps5-ip> --preset 1080p60
+```
+
+It uploads `out/ps5-discord-ng.elf`, waits for the new build and a Discord voice channel, starts the live, decodes two IDR frames from the hardware encoder to PNG, screenshots the control page with headless Chromium, records the status timeline and `discord-ng.log`, and writes `artifacts/<utc>-<preset>/report.md` with PASS/FAIL. Add `--no-upload` to retest without restarting the payload, or `--wait-game 0` if the console is already in a game.
+
+On a machine without `ffmpeg`, Pillow or Chromium (for example a tester's laptop), add `--no-decode --no-ui-shot`: the harness still verifies firmware, voice, frame/keyframe counters and audio levels, and saves the raw IDR keyframes (`ps5_frame_*.h264`) to be decoded and inspected on the analysis host.
 
 ## Troubleshooting
 

@@ -65,6 +65,8 @@ def main():
 
     log = ""
     logp = outdir / "discord-ng.log"
+    if not logp.exists():
+        logp = outdir / "log.txt"
     if logp.exists():
         log = logp.read_text(encoding="utf-8", errors="replace")
 
@@ -76,7 +78,8 @@ def main():
 
     fields = {}
     snaps = []
-    for raw in sorted(outdir.glob("ps5_frame_*.h264")):
+    raw_files = sorted(outdir.glob("ps5_frame_*.h264")) + sorted(outdir.glob("frame_*.h264"))
+    for raw in raw_files:
         px, err = decode_gray(raw)
         if px is None:
             snaps.append({"ok": False, "raw": raw, "error": err})
@@ -103,29 +106,44 @@ def main():
     frames = kf = audio = 0
     state = ""
     err_text = ""
+    report = {}
+    reportp = outdir / "report.json"
+    if reportp.exists():
+        try:
+            report = json.loads(reportp.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            report = {}
+        frames = int(report.get("frames") or 0)
+        kf = int(report.get("keyframes") or 0)
+        audio = int(report.get("audio_packets") or 0)
+        state = report.get("state") or state
+        err_text = report.get("error") or ""
+        if report.get("pcm_peak") is not None:
+            max_peak = max(max_peak, float(report["pcm_peak"]))
     finalp = outdir / "final_status.json"
     if finalp.exists():
         try:
             st = json.loads(finalp.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             st = {}
-        frames = int(st.get("video_frames") or 0)
-        kf = int(st.get("video_keyframes") or 0)
-        audio = int(st.get("audio_packets") or 0)
+        frames = max(frames, int(st.get("video_frames") or st.get("frames") or 0))
+        kf = max(kf, int(st.get("video_keyframes") or st.get("keyframes") or 0))
+        audio = max(audio, int(st.get("audio_packets") or st.get("audio") or 0))
         state = st.get("state") or state
-        err_text = st.get("last_error") or ""
+        err_text = st.get("last_error") or st.get("error") or ""
     statusp = outdir / "status.jsonl"
     if statusp.exists():
         for line in statusp.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
-                st = json.loads(line).get("status", {})
+                obj = json.loads(line)
+                st = obj.get("status", obj)
             except json.JSONDecodeError:
                 continue
-            frames = max(frames, int(st.get("video_frames") or 0))
-            kf = max(kf, int(st.get("video_keyframes") or 0))
-            audio = max(audio, int(st.get("audio_packets") or 0))
+            frames = max(frames, int(st.get("video_frames") or st.get("frames") or 0))
+            kf = max(kf, int(st.get("video_keyframes") or st.get("keyframes") or 0))
+            audio = max(audio, int(st.get("audio_packets") or st.get("audio") or 0))
             state = st.get("state") or state
-            err_text = st.get("last_error") or err_text
+            err_text = st.get("last_error") or st.get("error") or err_text
 
     checks = {
         "video frames produced": frames >= 10,

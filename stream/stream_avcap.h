@@ -33,6 +33,10 @@ void stream_avcap_request_keyframe(stream_avcap_t *cap);
 /* Debug/acceptance: write the next IDR (Annex-B, SPS/PPS included) to path. */
 void stream_avcap_request_snapshot(const char *path);
 
+/* Latest one-second PCM level from the game/system mix. */
+float stream_avcap_pcm_peak(void);
+float stream_avcap_pcm_mean(void);
+
 /* Blocking read of one Annex-B H.264 frame (SPS+PPS auto-prepended before IDR).
  * Returns frame length in bytes, 0 on privacy-guard skip, or <0 on fatal error.
  */

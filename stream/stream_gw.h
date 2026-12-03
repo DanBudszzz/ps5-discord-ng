@@ -39,6 +39,8 @@ typedef struct stream_status {
     uint64_t audio_bytes;
     uint32_t live_video_kbps;
     uint32_t live_fps;
+    float pcm_peak;
+    float pcm_mean;
 } stream_status_t;
 
 /* Start the main Discord Gateway background thread (loads token from vault.bin). */

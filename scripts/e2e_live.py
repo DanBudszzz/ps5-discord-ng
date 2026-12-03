@@ -260,8 +260,97 @@ def write_report(outdir: pathlib.Path, args, st_new, st_final, samples, snaps, c
     return passed
 
 
+# ---------- on-console self-test ----------
+SELFTEST_FILES = ["report.json", "report.txt", "status.jsonl", "log.txt",
+                  "frame_1.h264", "frame_2.h264"]
+
+
+def run_selftest(host: str, preset: str, outdir: pathlib.Path,
+                 wait_voice: float, wait_game: float) -> int:
+    """Trigger the payload's built-in acceptance test and pull the results.
+
+    The console does the work (waits for voice/game, starts the stream, grabs
+    two IDRs and the PCM level), so nothing has to stay attached on this side
+    except this poll loop. The run lands in /data/discord-ng/selftest/<stamp>/
+    and is mirrored into outdir.
+    """
+    w, h, fps, bps = PRESETS[preset]
+    url = f"/api/selftest?w={w}&h={h}&fps={fps}&bps={bps}"
+    code, body = http(host, url, method="POST")
+    print(f"[selftest] start -> HTTP {code} {body[:100]!r}")
+    if code == 409:
+        print("[selftest] a run is already in progress; attaching to it")
+    elif code != 200:
+        print("[selftest] FAIL: could not start the on-console self-test")
+        return 1
+
+    deadline = time.time() + wait_voice + wait_game + 240
+    last_phase = None
+    state = {}
+    while time.time() < deadline:
+        code, body = http(host, "/api/selftest", timeout=15)
+        if code == 200:
+            try:
+                state = json.loads(body)
+            except Exception:
+                state = {}
+            phase = state.get("phase")
+            if phase != last_phase:
+                print(f"[selftest] phase: {phase}")
+                last_phase = phase
+            if not state.get("running"):
+                break
+        time.sleep(2)
+    else:
+        print("[selftest] FAIL: timed out waiting for the run to finish")
+        return 1
+
+    run_dir = (state.get("dir") or "").rstrip("/")
+    report = state.get("report") or {}
+    if not run_dir:
+        print("[selftest] FAIL: console reported no run directory")
+        return 1
+    print(f"[selftest] console wrote {run_dir}")
+
+    got = 0
+    for name in SELFTEST_FILES:
+        code, data = http(host, f"/api/selftest/file?name={name}", timeout=30)
+        if code == 200 and data:
+            (outdir / name).write_bytes(data)
+            print(f"[selftest] {name}: {len(data)} bytes")
+            got += 1
+        else:
+            print(f"[selftest] {name}: not available (HTTP {code})")
+    if not got:
+        print("[selftest] FAIL: nothing downloaded")
+        return 1
+
+    # Pull a final status snapshot for the artifact, like the host-driven flow.
+    st = status(host)
+    if st:
+        (outdir / "final_status.json").write_text(
+            json.dumps(st, indent=2) + "\n", encoding="utf-8")
+
+    print()
+    verdict = "PASS" if report.get("passed") else "FAIL"
+    print(f"[selftest] console verdict: {verdict}")
+
+    analyzer = ROOT / "scripts" / "analyze_artifact.py"
+    if analyzer.exists() and (outdir / "frame_1.h264").exists():
+        print()
+        subprocess.run([sys.executable, str(analyzer), str(outdir)], check=False)
+
+    print()
+    print(f"[selftest] {verdict} — {outdir}")
+    return 0 if report.get("passed") else 1
+
+
 # ---------- main ----------
 def main() -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", required=True)
     ap.add_argument("--elf", type=pathlib.Path, default=ELF)
@@ -281,6 +370,9 @@ def main() -> int:
                     help="save raw IDR keyframes without ffmpeg/Pillow (analysis done on the host)")
     ap.add_argument("--no-ui-shot", action="store_true",
                     help="skip the headless-Chromium control-page screenshot")
+    ap.add_argument("--selftest", action="store_true",
+                    help="run the payload's on-console self-test and pull "
+                         "/data/discord-ng/selftest/<stamp>/ instead of driving /api/start")
     args = ap.parse_args()
 
     tag = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -305,6 +397,10 @@ def main() -> int:
             return 1
     print(f"[e2e] engine up: {st_new.get('version')} build {st_new.get('build')} "
           f"gw={st_new.get('gw_connected')} in_voice={st_new.get('in_voice')}")
+
+    if args.selftest:
+        return run_selftest(args.host, args.preset, outdir,
+                            args.wait_voice, args.wait_game)
 
     if not st_new.get("gw_connected"):
         print("[e2e] waiting for Discord gateway...")

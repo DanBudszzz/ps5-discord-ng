@@ -79,6 +79,13 @@ static pthread_mutex_t g_snap_mtx = PTHREAD_MUTEX_INITIALIZER;
 static char g_snap_path[256];
 static int  g_snap_pending;
 
+/* Latest one-second PCM level, exposed for /api/status and the self-test. */
+static volatile float g_pcm_peak;
+static volatile float g_pcm_mean;
+
+float stream_avcap_pcm_peak(void) { return g_pcm_peak; }
+float stream_avcap_pcm_mean(void) { return g_pcm_mean; }
+
 struct stream_avcap {
     stream_avcap_cfg_t cfg;
     uint64_t vh;
@@ -653,13 +660,21 @@ int stream_avcap_read_video(stream_avcap_t *c,
         }
         pthread_mutex_unlock(&g_snap_mtx);
         if (snap) {
-            FILE *f = fopen(spath, "wb");
+            /* Write to .tmp then rename, so a reader never sees half an IDR. */
+            char tmp[264];
+            snprintf(tmp, sizeof(tmp), "%s.tmp", spath);
+            FILE *f = fopen(tmp, "wb");
             if (f) {
                 size_t w = fwrite(out, 1, total, f);
                 fclose(f);
-                slog("[avcap] snapshot IDR %zu B -> %s\n", w, spath);
+                if (rename(tmp, spath) == 0) {
+                    slog("[avcap] snapshot IDR %zu B -> %s\n", w, spath);
+                } else {
+                    slog("[avcap] snapshot rename(%s) failed\n", spath);
+                    unlink(tmp);
+                }
             } else {
-                slog("[avcap] snapshot open(%s) failed\n", spath);
+                slog("[avcap] snapshot open(%s) failed\n", tmp);
             }
         }
     }
@@ -708,6 +723,8 @@ int stream_avcap_read_audio_opus(stream_avcap_t *c,
                 mean_abs += (double)a;
             }
             if (nsamp) mean_abs /= (double)nsamp;
+            g_pcm_peak = peak;
+            g_pcm_mean = (float)mean_abs;
             slog("[audio] pcm peak=%.4f mean_abs=%.4f samples=%zu\n",
                  peak, mean_abs, nsamp);
             last_level_ms = now;

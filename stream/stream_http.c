@@ -1,4 +1,5 @@
 #include "stream_http.h"
+#include "selftest.h"
 #include "stream_avcap.h"
 #include "stream_gw.h"
 #include "stream_log.h"
@@ -49,6 +50,7 @@ static const char INDEX_HTML[] =
 "button{flex:1;padding:12px;border:0;border-radius:8px;font-size:15px;font-weight:700;cursor:pointer}"
 ".b-go{background:#5865f2;color:#fff}.b-go:disabled{opacity:.45;cursor:not-allowed}"
 ".b-stop{background:#da373c;color:#fff}.b-kf{background:#4e5058;color:#fff;flex:0.6;font-size:13px}"
+".b-test{background:#23a559;color:#fff;flex:0.9;font-size:13px}"
 ".err{margin-top:12px;padding:10px;border-radius:8px;background:rgba(237,66,69,.15);color:#ff8a8d;font-size:13px;display:none}"
 "</style></head><body><div class='card'>"
 "<h1>PS5 Discord Go Live <span id='pill' class='pill p-idle'>IDLE</span></h1>"
@@ -64,16 +66,18 @@ static const char INDEX_HTML[] =
 "<div class='stat'><div class='k'>Audio Packets</div><div class='v' id='audio'>0</div></div>"
 "</div>"
 "<select id='preset'>"
-"<option value='1280x720x30x5000000' selected>720p 30 fps (5 Mbps — Recommended)</option>"
+"<option value='1280x720x30x5000000'>720p 30 fps (5 Mbps)</option>"
 "<option value='1280x720x60x8000000'>720p 60 fps (8 Mbps)</option>"
 "<option value='1920x1080x30x8000000'>1080p 30 fps (8 Mbps)</option>"
-"<option value='1920x1080x60x10000000'>1080p 60 fps (10 Mbps)</option>"
+"<option value='1920x1080x60x10000000' selected>1080p 60 fps (10 Mbps — Recommended)</option>"
 "</select>"
 "<div class='btns'>"
 "<button id='btnGo' class='b-go' onclick='startStream()'>Go Live</button>"
 "<button id='btnStop' class='b-stop' onclick='stopStream()'>Stop</button>"
 "<button class='b-kf' onclick='reqKf()'>Keyframe</button>"
+"<button class='b-test' onclick='runTest()'>Self-test</button>"
 "</div>"
+"<div id='test' class='sub' style='margin:14px 0 0'>Self-test: idle</div>"
 "<div id='err' class='err'></div>"
 "<div style='margin-top:16px;display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#72767d'>"
 "<span>ps5-discord-ng " DNG_VERSION_FULL "</span>"
@@ -100,7 +104,19 @@ static const char INDEX_HTML[] =
 "await fetch('/api/start?w='+w+'&h='+h+'&fps='+f+'&bps='+b,{method:'POST'});refresh();}"
 "async function stopStream(){await fetch('/api/stop',{method:'POST'});refresh();}"
 "async function reqKf(){await fetch('/api/keyframe',{method:'POST'});}"
-"setInterval(refresh,1500);refresh();"
+"async function runTest(){"
+"const [w,h,f,b]=document.getElementById('preset').value.split('x');"
+"const r=await fetch('/api/selftest?w='+w+'&h='+h+'&fps='+f+'&bps='+b,{method:'POST'});"
+"const j=await r.json();const e=document.getElementById('test');"
+"if(!j.ok){e.textContent='Self-test: '+(j.error||'failed');return;}"
+"e.textContent='Self-test: starting...';pollTest();}"
+"async function pollTest(){"
+"try{const r=await fetch('/api/selftest');const j=await r.json();const e=document.getElementById('test');"
+"let s='Self-test: '+j.phase;if(j.report){s+=' — '+(j.report.passed?'PASS':'FAIL');}e.textContent=s;"
+"if(j.running){setTimeout(pollTest,2000);}"
+"else if(j.dir){e.innerHTML=s+\" · <a style='color:#00a8fc' href='/api/selftest/report'>report</a> · <a style='color:#00a8fc' href='/api/selftest/file?name=report.json'>json</a> · <a style='color:#00a8fc' href='/api/selftest/file?name=frame_1.h264'>frame 1</a> · <a style='color:#00a8fc' href='/api/selftest/file?name=frame_2.h264'>frame 2</a>\";}"
+"}catch(x){}}"
+"setInterval(refresh,1500);refresh();pollTest();"
 "</script></body></html>";
 
 static void send_http(int fd, int code, const char *ctype, const char *body, size_t blen) {
@@ -167,7 +183,8 @@ static pid_t shell_pid_from_state(void) {
     return pid;
 }
 
-static int g_preset_idx = 3; /* default: 3 = 1080p60 */static const struct { uint32_t w, h, fps, bps; } G_PRESETS[4] = {
+static int g_preset_idx = 3; /* default: 3 = 1080p60 */
+static const struct { uint32_t w, h, fps, bps; } G_PRESETS[4] = {
     { 1280,  720, 30,  5000000 },
     { 1280,  720, 60,  8000000 },
     { 1920, 1080, 30,  8000000 },
@@ -183,6 +200,18 @@ static uint32_t parse_qparam(const char *path, const char *key, uint32_t def) {
     char *end = NULL;
     uint32_t v = (uint32_t)strtoul(p, &end, 10);
     return (end != p) ? v : def;
+}
+
+static void parse_qstr(const char *path, const char *key, char *out, size_t cap) {
+    out[0] = '\0';
+    char pat[32];
+    snprintf(pat, sizeof(pat), "%s=", key);
+    const char *p = strstr(path, pat);
+    if (!p) return;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '&' && o + 1 < cap) out[o++] = *p++;
+    out[o] = '\0';
 }
 
 static void handle_client(int cfd) {
@@ -242,7 +271,7 @@ static void handle_client(int cfd) {
     } else if (strcmp(path, "/api/status") == 0) {
         stream_status_t st;
         stream_gw_get_status(&st);
-        char json_buf[1280];
+        char json_buf[1536];
         int jlen = snprintf(json_buf, sizeof(json_buf),
             "{\"version\":\"%s\",\"build\":\"%s\",\"gw_connected\":%s,\"username\":\"%s\",\"user_id\":\"%s\","
             "\"guild_id\":\"%s\",\"channel_id\":\"%s\",\"in_voice\":%s,"
@@ -252,7 +281,7 @@ static void handle_client(int cfd) {
             "\"dave_version\":%u,\"viewer_count\":%u,"
             "\"video_frames\":%llu,\"video_keyframes\":%llu,\"video_bytes\":%llu,"
             "\"audio_packets\":%llu,\"audio_bytes\":%llu,"
-            "\"live_video_kbps\":%u,\"live_fps\":%u}",
+            "\"live_video_kbps\":%u,\"live_fps\":%u,\"pcm_peak\":%.4f,\"pcm_mean\":%.4f}",
             DNG_VERSION_FULL, DNG_BUILD_ID, st.gw_connected ? "true" : "false", st.username, st.user_id,
             st.guild_id, st.channel_id, st.in_voice ? "true" : "false",
             st.game_title_id, st.game_title,
@@ -264,8 +293,45 @@ static void handle_client(int cfd) {
             (unsigned long long)st.video_bytes,
             (unsigned long long)st.audio_packets,
             (unsigned long long)st.audio_bytes,
-            st.live_video_kbps, st.live_fps);
+            st.live_video_kbps, st.live_fps, st.pcm_peak, st.pcm_mean);
         send_http(cfd, 200, "application/json", json_buf, (size_t)jlen);
+    } else if (strncmp(path, "/api/selftest", 13) == 0) {
+        const char *q = path + 13;
+        if (*q == '\0' || *q == '?') {
+            if (strcmp(method, "POST") == 0) {
+                uint32_t w   = parse_qparam(path, "w", 1920);
+                uint32_t h   = parse_qparam(path, "h", 1080);
+                uint32_t fps = parse_qparam(path, "fps", 60);
+                uint32_t bps = parse_qparam(path, "bps", 10000000);
+                int rc = stream_selftest_start(w, h, fps, bps);
+                const char *resp = (rc == 0) ? "{\"ok\":true}"
+                                             : "{\"ok\":false,\"error\":\"already running\"}";
+                send_http(cfd, rc == 0 ? 200 : 409, "application/json", resp, strlen(resp));
+            } else {
+                char js[4600];
+                int n = stream_selftest_status_json(js, sizeof(js));
+                send_http(cfd, 200, "application/json", js, (size_t)n);
+            }
+        } else if (strncmp(q, "/file", 5) == 0) {
+            char name[80], fp[400];
+            parse_qstr(path, "name", name, sizeof(name));
+            if (stream_selftest_file_path(name, fp, sizeof(fp)) == 0) {
+                const char *ct = "text/plain; charset=utf-8";
+                if (strstr(name, ".h264")) ct = "video/h264";
+                else if (strstr(name, ".json")) ct = "application/json";
+                send_file(cfd, ct, fp);
+            } else {
+                send_http(cfd, 400, "text/plain", "bad file name\n", 14);
+            }
+        } else if (strncmp(q, "/report", 7) == 0) {
+            char fp[400];
+            if (stream_selftest_file_path("report.txt", fp, sizeof(fp)) == 0)
+                send_file(cfd, "text/plain; charset=utf-8", fp);
+            else
+                send_http(cfd, 404, "text/plain", "No self-test yet.\n", 19);
+        } else {
+            send_http(cfd, 404, "text/plain", "Not Found", 9);
+        }
     } else if (strncmp(path, "/api/toggle", 11) == 0) {
         stream_status_t st;
         stream_gw_get_status(&st);

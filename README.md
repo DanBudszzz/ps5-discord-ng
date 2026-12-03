@@ -99,6 +99,26 @@ python3 scripts/check_ui.py --host <ps5-ip> --reload   # restart the UI and wait
 
 PASS means the hook rebuilt `NPXS40036` and handed it to Hermes; open Game Base → Discord → Voice Chat to use the button.
 
+### On-console self-test
+
+The payload can run the whole acceptance test itself — no PC-side Python needed. Open `http://<ps5-ip>:8099/` and press **Self-test** (or `curl -X POST http://<ps5-ip>:8099/api/selftest`). It:
+
+1. waits up to 5 minutes for you to join a Discord voice channel and launch a game,
+2. starts Go Live at the chosen preset,
+3. captures two raw IDR keyframes and the real PCM level,
+4. stops only if it started the stream itself,
+5. writes `/data/discord-ng/selftest/<timestamp>/` with `report.txt`, `report.json`, `frame_1.h264`, `frame_2.h264`, `status.jsonl` and the last 1 MB of the log.
+
+The run's `report` links appear in the web page; the same files can be fetched with `/api/selftest/file?name=report.json` (and `frame_1.h264`, `frame_2.h264`, `log.txt`). Copy the folder to a PC and run `scripts/analyze_artifact.py <folder>` to decode the keyframes and confirm the picture is non-black and moving.
+
+From a PC you can do the whole thing in one command — upload the build, trigger the self-test, wait, pull the folder and analyse it:
+
+```bash
+python3 scripts/e2e_live.py --host <ps5-ip> --preset 1080p60 --selftest --wait-voice 600 --wait-game 600
+```
+
+`--no-upload` attaches to a payload that is already running. `scripts/fetch_selftest.py --host <ps5-ip>` only downloads the newest run (useful after pressing **Self-test** in the browser), and everything is also visible on the console over FTP at `/data/discord-ng/selftest/`.
+
 ## Troubleshooting
 
 > [!IMPORTANT]

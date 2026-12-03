@@ -1316,6 +1316,8 @@ extern "C" void stream_gw_get_status(stream_status_t *out) {
     pthread_mutex_lock(&g_mtx);
     *out = g_st;
     pthread_mutex_unlock(&g_mtx);
+    out->pcm_peak = stream_avcap_pcm_peak();
+    out->pcm_mean = stream_avcap_pcm_mean();
 }
 
 extern "C" void stream_gw_set_daemon_bridge(int dd_pid, uint64_t dd_cave) {

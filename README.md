@@ -47,7 +47,7 @@ There is nothing else to install: `ps5-discord-ng.elf` patches `SceShellUI` and 
    - Scan the **Discord QR code** (rendered locally as SVG on the PS5) or tap **Open in Discord App** on your phone and confirm login — powered by Discord Remote Auth v2 (`wss://remote-auth-gateway.discord.gg/?v=2`) with RSA-2048 OAEP-SHA256 running directly on the PS5 via `libSceLibreSsl3.sprx`.
    - **Use the QR code where possible.** Some users have received "suspicious activity" emails from Discord, and a token copied from a browser can trigger them. Keep the collapsible **Manual token** fallback for when QR sign-in keeps failing.
 4. Your token is encrypted at rest in `/data/discord-ng/vault.bin` (`0600`) using **AES-256-GCM** with a console-bound key derived from the PS5's `OpenPsId` + random salt.
-5. **Sign out and back in once** on your PS5 (while `ps5-discord-ng.elf` stays running) so the native **Go Live** button appears in the Discord Voice Chat panel, then open **Game Base → Discord** and join any voice channel!
+5. **Reload the PS5 UI once** (while `ps5-discord-ng.elf` stays running) so the native **Go Live** button appears in the Discord Voice Chat panel. PS5 Discord is PSN-linked and has no sign-out button, so run `curl -X POST http://<ps5-ip>:8099/api/reload-ui` from a PC. This briefly restarts `SceShellUI`/the home screen and drops voice; the game usually stays running. Then open **Game Base → Discord**, join a voice channel, and use **Go Live**.
 
 > [!TIP]
 > To re-authenticate later, create an empty `/data/discord-ng/reauth` file (or delete `/data/discord-ng/vault.bin`) and re-run `ps5-discord-ng.elf`.
@@ -57,7 +57,7 @@ There is nothing else to install: `ps5-discord-ng.elf` patches `SceShellUI` and 
 | Firmware | Game Base Voice (No-PSN + DAVE) | Native Voice Chat Panel Go Live (1080p60) | Status |
 | :--- | :--- | :--- | :--- |
 | **11.20** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
-| **11.60** | Offsets verified | Dynamic on-console HBC patcher | Voice + 1080p60 Go Live verified on-console (2026-12-03): decodable H.264, moving frames, non-silent Opus. |
+| **11.60** | Verified | Verified (native, 2026-12-03) | Voice + native Go Live at 1080p60 verified on-console: decodable H.264, moving frames, non-silent Opus. |
 | **12.00** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
 | **12.20** | Verified | Verified | Verified on-console. |
 | **12.40** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
@@ -90,6 +90,15 @@ python3 scripts/analyze_artifact.py artifacts/<utc>-<preset>
 
 It decodes the raw IDRs with `ffmpeg`, checks brightness and frame-to-frame motion without Pillow, reads `final_status.json` and `discord-ng.log`, and prints the same PASS/FAIL verdict. This is the supported way to validate a console you cannot reach directly — the tester only needs Python 3.
 
+To validate the native button on any firmware:
+
+```bash
+python3 scripts/check_ui.py --host <ps5-ip>            # report the last injection
+python3 scripts/check_ui.py --host <ps5-ip> --reload   # restart the UI and wait for the patch
+```
+
+PASS means the hook rebuilt `NPXS40036` and handed it to Hermes; open Game Base → Discord → Voice Chat to use the button.
+
 ## Troubleshooting
 
 > [!IMPORTANT]
@@ -97,8 +106,8 @@ It decodes the raw IDRs with `ffmpeg`, checks brightness and frame-to-frame moti
 
 ### No "Go Live" button in the Voice Chat panel
 1. **Update to the latest release** from [GitHub Releases](https://github.com/geodox/ps5-discord-ng/releases) — older builds used static per-firmware HBC deltas and missed consoles with different Sony RNPS/CDN revisions of `NPXS40036.hbc`. Current releases patch `NPXS40036.hbc` dynamically on-console.
-2. **Sign out and back in once** on your PS5 while `ps5-discord-ng.elf` is running so `SceShellUI` reloads `NPXS40036.hbc` through our hook.
-3. **Check `discord-ng.log`** for `[hermes_ui] DYNAMICALLY PATCHED NPXS40036`.
+2. **Reload `SceShellUI`** while `ps5-discord-ng.elf` is running: PS5 Discord has no per-app sign-out button, so run `curl -X POST http://<ps5-ip>:8099/api/reload-ui`. The hook is only invoked when Hermes evaluates `NPXS40036.hbc`; a UI that was already running keeps the unpatched bundle. The reload briefly restarts the home screen and drops voice.
+3. **Check `discord-ng.log`** for `[hermes_ui] DYNAMICALLY PATCHED NPXS40036`, or run `python3 scripts/check_ui.py --host <ps5-ip> --reload` to do the reload and verdict automatically.
 4. **Web fallback:** You can always start/stop Go Live and change stream quality from any phone or PC browser at `http://<ps5-ip>:8099/`.
 
 ### QR sign-in fails: `Error: Discord requested CAPTCHA (HTTP/1.1 400 Bad Request) - use manual token below.`

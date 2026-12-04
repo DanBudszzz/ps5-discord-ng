@@ -477,18 +477,14 @@ int hbc_patch_voice_chat(const uint8_t *src, size_t src_len,
         return -1;
     }
 
-    /* Quick check: is this NPXS40036 (rnps-action-cards)? */
+    /* Is this NPXS40036 (rnps-action-cards)? A new UI revision can rename the
+     * CTA component strings while the Discord voice-chat data model stays the
+     * same, so also accept the bundle when the full set of action-card model
+     * anchors is present. Function discovery below still validates the layout;
+     * a bundle that only shares the model names fails there harmlessly. */
     int id_rtc  = find_ascii_string_id(src, &H, &S, "RealTimeCommunicationCard");
     int id_exit = find_ascii_string_id(src, &H, &S, "exit-party-cta-button");
     int id_opt  = find_ascii_string_id(src, &H, &S, "option-cta-button");
-    if (id_rtc < 0 || id_exit < 0 || id_opt < 0) {
-        /* Not NPXS40036. Record which probes missed: on older firmware the
-         * action-cards bundle can use different component names, and this line
-         * is the only way to tell that apart from an unrelated HBC. */
-        if (err_buf) snprintf(err_buf, err_cap, "rtc=%d exit=%d opt=%d",
-                             id_rtc >= 0, id_exit >= 0, id_opt >= 0);
-        return 0; /* Valid HBC, just not NPXS40036 */
-    }
 
     /* Resolve required anchor string IDs */
     int id_isAudioVis = find_ascii_string_id(src, &H, &S, "isAudioBalanceMenuVisible");
@@ -501,9 +497,24 @@ int hbc_patch_voice_chat(const uint8_t *src, size_t src_len,
     int id_more       = find_ascii_string_id(src, &H, &S, "more");
     int id_map        = find_ascii_string_id(src, &H, &S, "map");
 
+    int ac_cta = (id_rtc >= 0) + (id_exit >= 0) + (id_opt >= 0);
+    int ac_model = (id_isAudioVis >= 0) + (id_toggleMute >= 0) +
+                   (id_audioBal >= 0) + (id_muteChan >= 0);
+    if (ac_cta < 3 && ac_model < 4) {
+        /* Not NPXS40036. Record which probes matched so a support log can tell
+         * a renamed action-cards bundle from an unrelated HBC. */
+        if (err_buf) snprintf(err_buf, err_cap, "rtc=%d exit=%d opt=%d model=%d/4",
+                             id_rtc >= 0, id_exit >= 0, id_opt >= 0, ac_model);
+        return 0; /* Valid HBC, just not NPXS40036 */
+    }
+
     if (id_isAudioVis < 0 || id_chanId < 0 || id_chanType < 0 || id_chanActive < 0 ||
         id_toggleMute < 0 || id_audioBal < 0 || id_muteChan < 0 || id_more < 0 || id_map < 0) {
-        if (err_buf) snprintf(err_buf, err_cap, "missing anchor strings in NPXS40036");
+        if (err_buf) snprintf(err_buf, err_cap,
+                              "anchors: vis=%d ch=%d type=%d active=%d mute=%d bal=%d mch=%d more=%d map=%d",
+                              id_isAudioVis >= 0, id_chanId >= 0, id_chanType >= 0,
+                              id_chanActive >= 0, id_toggleMute >= 0, id_audioBal >= 0,
+                              id_muteChan >= 0, id_more >= 0, id_map >= 0);
         return -1;
     }
 

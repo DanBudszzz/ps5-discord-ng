@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -121,6 +122,12 @@ static void *dns_diag_thread(void *arg) {
 #define PID_PATH    "/data/discord-ng/pid"
 #define STOP_PATH   "/data/discord-ng/stop"
 #define STATE_PATH "/data/discord-ng/state.txt"
+/* Which SceShellUI pid already got the native Go Live button. */
+#define UI_STATE_PATH "/data/discord-ng/ui-patched.txt"
+/* Present while the running SceShellUI serves the patched action-cards bundle. */
+#define UI_READY_PATH "/data/discord-ng/ui-ready"
+/* Create this file to keep the payload from ever restarting SceShellUI. */
+#define UI_AUTOFIX_OFF "/data/discord-ng/ui-autofix.off"
 #define LOG_PATH   DNG_LOG_PATH
 
 /* Per-firmware verified offsets & prologue bytes */
@@ -811,6 +818,50 @@ static void write_state_file(pid_t shell_pid, pid_t party_pid,
     }
 }
 
+/* SceShellUI pid that already received the patched action-cards bundle, or -1.
+ * The patch lives in the JS heap of that exact process, so a new pid always
+ * means the Go Live button has to be injected again. PIDs are reused across
+ * boots (SceShellUI is usually 160), so the boot time is stored alongside. */
+static long ui_boot_id(void) {
+    struct timeval bt;
+    size_t len = sizeof(bt);
+    int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+    memset(&bt, 0, sizeof(bt));
+    if (sysctl(mib, 2, &bt, &len, NULL, 0) != 0) return -1;
+    return (long)bt.tv_sec;
+}
+
+static pid_t ui_state_get(void) {
+    FILE *f = fopen(UI_STATE_PATH, "r");
+    if (!f) return -1;
+    int pid = -1;
+    long boot = -1;
+    int n = fscanf(f, "%d %ld", &pid, &boot);
+    fclose(f);
+    if (n != 2) return -1;
+    if (boot != ui_boot_id()) return -1;
+    return (pid_t)pid;
+}
+
+static void ui_state_put(pid_t shell_pid) {
+    if (shell_pid <= 0) return;
+    FILE *f = fopen(UI_STATE_PATH, "wb");
+    if (f) {
+        fprintf(f, "%d %ld\n", (int)shell_pid, ui_boot_id());
+        fclose(f);
+    }
+    /* Cheap marker for /api/status: this SceShellUI has the button. */
+    FILE *r = fopen(UI_READY_PATH, "wb");
+    if (r) {
+        fprintf(r, "%d\n", (int)shell_pid);
+        fclose(r);
+    }
+}
+
+static void ui_state_clear(void) {
+    unlink(UI_READY_PATH);
+}
+
 static int install_shellui(pid_t shell_pid, const struct fw_profile *fw,
                            const char *token, const char *tok_type, uint32_t raw_mode,
                            uintptr_t *da_out, uintptr_t *mono_out, uintptr_t *cave_out) {
@@ -1122,6 +1173,24 @@ int main(void) {
     int shell_restart_burst = 0;
     int shell_reinstall_disabled = 0;
 
+    /* The action-cards bundle is evaluated once per SceShellUI process. If the
+     * user opened Game Base -> Discord before this payload attached, the Hermes
+     * hook was not in place yet and the Go Live button stays missing. Restart
+     * SceShellUI exactly once (when idle) instead of asking the user to do it. */
+    time_t autofix_at = time(NULL) + 8;
+    time_t autofix_deadline = time(NULL) + 15 * 60;
+    int autofix_done = 0;
+    int autofix_attempts = 0;
+    int autofix_wait_logged = 0;
+    unsigned seen_patches = 0;
+    if (ui_state_get() == shell_pid) {
+        autofix_done = 1;
+        dlog("[ui] Go Live button already patched in SceShellUI pid %d — no restart needed\n",
+             (int)shell_pid);
+    } else {
+        ui_state_clear();
+    }
+
     for (;;) {
         hermes_ui_poll(shell_pid, remote_read, remote_write_live);
 
@@ -1129,6 +1198,62 @@ int main(void) {
         if (++proc_tick >= 40u) {
             proc_tick = 0;
             if (stop_requested()) shutdown_for_replacement();
+
+            /* Remember which SceShellUI already received the patched bundle. */
+            unsigned pc = hermes_ui_patch_count();
+            if (pc != seen_patches) {
+                seen_patches = pc;
+                autofix_done = 1;
+                ui_state_put(shell_pid);
+            }
+
+            if (!autofix_done && !shell_reinstall_disabled && time(NULL) >= autofix_at) {
+                if (access(UI_AUTOFIX_OFF, F_OK) == 0) {
+                    autofix_done = 1;
+                    dlog("[ui] auto-fix disabled (%s present) — POST /api/reload-ui if the button is missing\n",
+                         UI_AUTOFIX_OFF);
+                } else {
+                    stream_status_t ust;
+                    memset(&ust, 0, sizeof(ust));
+                    stream_gw_get_status(&ust);
+                    /* Give the gateway a moment to learn whether we are in a
+                     * call; killing ShellUI during a voice call is rude. */
+                    int gw_pending = !ust.gw_connected &&
+                                     time(NULL) < autofix_deadline - 13 * 60;
+                    int busy = gw_pending || ust.in_voice ||
+                               ust.state == STREAM_STATE_LIVE ||
+                               ust.state == STREAM_STATE_CONNECTING;
+                    if (busy && time(NULL) < autofix_deadline) {
+                        if (!autofix_wait_logged) {
+                            autofix_wait_logged = 1;
+                            dlog("[ui] auto-fix waiting for an idle moment (in voice/streaming)\n");
+                        }
+                        autofix_at = time(NULL) + 20;
+                    } else if (busy) {
+                        autofix_done = 1;
+                        dlog("[ui] auto-fix skipped while busy — POST /api/reload-ui when idle\n");
+                    } else {
+                        autofix_attempts++;
+                        dlog("[ui] action-cards bundle was loaded before the hook — restarting SceShellUI (attempt %d of 2) for the Go Live button\n",
+                             autofix_attempts);
+                        dng_notify("Discord NG %s: restarting the home UI once to add the Discord Go Live button",
+                                   DNG_VERSION);
+                        if (kill(shell_pid, SIGKILL) != 0) {
+                            autofix_done = 1;
+                            dlog("[ui] auto-fix kill(%d) failed errno=%d — POST /api/reload-ui manually\n",
+                                 (int)shell_pid, errno);
+                        } else if (autofix_attempts >= 2) {
+                            autofix_done = 1;
+                        } else {
+                            /* The reinstall waits for modules + 3 s; give the
+                             * bundle a full minute to come back through. */
+                            autofix_at = time(NULL) + 60;
+                            autofix_wait_logged = 0;
+                        }
+                    }
+                }
+            }
+
             pid_t np = find_pid("SceShellUI");
             if (np > 0 && np != shell_pid) {
                 time_t now = time(NULL);
@@ -1139,6 +1264,7 @@ int main(void) {
                 }
                 last_shell_restart = now;
                 hermes_ui_reset();
+                ui_state_clear();
                 shell_pid = np;
 
                 if (shell_reinstall_disabled || shell_restart_burst >= 2) {

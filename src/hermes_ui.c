@@ -28,6 +28,14 @@
 
 static uintptr_t g_cave_addr = 0;
 static uintptr_t g_ac_dst    = 0;
+/* Incremented every time a stock NPXS40036 was replaced with a patched copy.
+ * The launcher reads it to decide whether this SceShellUI still needs the
+ * one-off restart that makes the bundle pass through the hook again. */
+static unsigned g_patch_count = 0;
+
+unsigned hermes_ui_patch_count(void) {
+    return g_patch_count;
+}
 
 /* Zero-fill ac_dst while SceShellUI is attached (PT_IO write). The live writer
  * (kernel_proc_copyin, page-table walk) can only write pages already backed by
@@ -482,6 +490,7 @@ void hermes_ui_poll(pid_t shell_pid, fn_remote_read_t r_read, fn_remote_write_t 
                             r_write(shell_pid, g_cave_addr + CTX_DYN_DST_SZ, &dsz, 8);
                             r_write(shell_pid, g_cave_addr + CTX_DYN_BUILT, &one, 8);
                             reply = 2; /* READY */
+                            g_patch_count++;
                             slog("[hermes_ui] DYNAMICALLY PATCHED NPXS40036 (hash=%s, src=%u, %s, markers=%s)\n",
                                  hstr, flen, msg, marks[0] ? marks : "none");
                         } else {

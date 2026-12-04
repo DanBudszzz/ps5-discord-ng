@@ -170,6 +170,10 @@ static void send_file(int fd, const char *ctype, const char *path) {
     fclose(f);
 }
 
+/* Present while main.c's watcher knows the running SceShellUI serves the
+ * patched action-cards bundle (i.e. the native Go Live button is injected). */
+#define UI_READY_PATH "/data/discord-ng/ui-ready"
+
 /* SceShellUI's pid is written to the state file by main.c. Reading it here keeps
  * this module independent of main.c's globals. */
 static pid_t shell_pid_from_state(void) {
@@ -282,7 +286,7 @@ static void handle_client(int cfd) {
             "\"dave_version\":%u,\"viewer_count\":%u,"
             "\"video_frames\":%llu,\"video_keyframes\":%llu,\"video_bytes\":%llu,"
             "\"audio_packets\":%llu,\"audio_bytes\":%llu,"
-            "\"live_video_kbps\":%u,\"live_fps\":%u,\"pcm_peak\":%.4f,\"pcm_mean\":%.4f}",
+            "\"live_video_kbps\":%u,\"live_fps\":%u,\"pcm_peak\":%.4f,\"pcm_mean\":%.4f,\"ui_patched\":%s}",
             DNG_VERSION_FULL, DNG_BUILD_ID, st.gw_connected ? "true" : "false", st.username, st.user_id,
             st.guild_id, st.channel_id, st.in_voice ? "true" : "false",
             st.game_title_id, st.game_title,
@@ -294,7 +298,8 @@ static void handle_client(int cfd) {
             (unsigned long long)st.video_bytes,
             (unsigned long long)st.audio_packets,
             (unsigned long long)st.audio_bytes,
-            st.live_video_kbps, st.live_fps, st.pcm_peak, st.pcm_mean);
+            st.live_video_kbps, st.live_fps, st.pcm_peak, st.pcm_mean,
+            access(UI_READY_PATH, F_OK) == 0 ? "true" : "false");
         send_http(cfd, 200, "application/json", json_buf, (size_t)jlen);
     } else if (strncmp(path, "/api/selftest", 13) == 0) {
         const char *q = path + 13;

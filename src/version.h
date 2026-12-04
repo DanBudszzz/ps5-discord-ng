@@ -1,7 +1,7 @@
 #ifndef DNG_VERSION_H
 #define DNG_VERSION_H
 
-#define DNG_VERSION "26.12.3d-beta"
+#define DNG_VERSION "26.12.3e-beta"
 
 #ifndef DNG_BUILD_ID
 #define DNG_BUILD_ID __DATE__ " " __TIME__

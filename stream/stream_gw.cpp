@@ -1,4 +1,5 @@
 extern "C" {
+#include "discord_ident.h"
 #include "presence.h"
 #include "stream_avcap.h"
 #include "stream_dave.h"
@@ -17,6 +18,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
@@ -34,6 +36,7 @@ extern "C" int ps5_bridge_write(pid_t pid, uintptr_t addr, const void *buf, size
 static const uint8_t VAULT_MAGIC[8] = {'D','S','C','N','G','V','0','1'};
 #define VAULT_PATH "/data/discord-ng/vault.bin"
 #define TOKEN_FALLBACK_PATH "/data/discord-ng/token.txt"
+#define REAUTH_PATH "/data/discord-ng/reauth"
 
 struct vault_creds {
     uint32_t raw_mode;
@@ -151,6 +154,86 @@ static stream_status_t g_st;
 static std::string g_session_id;
 static std::string g_voice_session_id;
 
+/* ---- Rich Presence game icons ----
+ * Discord only shows an image from an outside URL after it is registered
+ * through the external-assets endpoint of an application, and the activity must
+ * carry that application's ID. The URL points at the icon Worker (icon-worker/),
+ * which Discord's media proxy fetches; the console itself only talks to Discord,
+ * never to Sony. Leave either define empty to send name-only presence. */
+#define DNG_PRESENCE_APP_ID "1578099828519469197"
+#define DNG_ICON_BASE       "https://ps5-discord-ng-icons.mcdoogledude.workers.dev"
+
+static std::map<std::string, std::string> g_icon_cache; /* tid -> "mp:external/..." ("" = pending/none) */
+static std::atomic<int> g_pres_dirty{0};
+
+struct icon_job { std::string tid, token; };
+
+/* Retail title IDs only: four letters + five digits (PPSA01474, CUSA11826). */
+static bool is_title_id(const std::string &tid) {
+    if (tid.size() != 9) return false;
+    for (size_t i = 0; i < 9; i++) {
+        char c = tid[i];
+        if (i < 4 ? (c < 'A' || c > 'Z') : (c < '0' || c > '9')) return false;
+    }
+    return true;
+}
+
+static std::string discord_external_asset(const std::string &url, const std::string &token) {
+    std::string path = std::string("/api/v9/applications/") + DNG_PRESENCE_APP_ID + "/external-assets";
+    std::string hdrs = std::string(dng_ident_rest_headers()) +
+                       "Origin: https://discord.com\r\n"
+                       "Referer: https://discord.com/channels/@me\r\n"
+                       "Authorization: " + token + "\r\nContent-Type: application/json\r\n";
+    std::string req = json({{"urls", json::array({url})}}).dump();
+    char *body = NULL;
+    int st = stream_https_request("discord.com", "POST", path.c_str(), hdrs.c_str(), req.c_str(), &body, 16 * 1024);
+    std::string asset;
+    if (st == 200 && body) {
+        json j = json::parse(body, nullptr, false);
+        if (j.is_array() && !j.empty() && j[0].contains("external_asset_path") &&
+            j[0]["external_asset_path"].is_string())
+            asset = "mp:" + j[0]["external_asset_path"].get<std::string>();
+    } else {
+        slog("[presence] Discord external-assets failed (HTTP %d)\n", st);
+    }
+    free(body);
+    return asset;
+}
+
+static void *icon_thread(void *arg) {
+    icon_job *job = (icon_job *)arg;
+    std::string url = std::string(DNG_ICON_BASE) + "/icon/" + job->tid + ".png";
+    std::string asset = discord_external_asset(url, job->token);
+    if (!asset.empty()) {
+        pthread_mutex_lock(&g_mtx);
+        g_icon_cache[job->tid] = asset;
+        pthread_mutex_unlock(&g_mtx);
+        g_pres_dirty.store(1);
+        slog("[presence] game icon ready for %s\n", job->tid.c_str());
+    }
+    delete job;
+    return NULL;
+}
+
+/* Returns the cached asset for tid, starting a background lookup on first use. */
+static std::string presence_icon(const std::string &tid) {
+    if (!DNG_PRESENCE_APP_ID[0] || !DNG_ICON_BASE[0] || !is_title_id(tid)) return "";
+    pthread_mutex_lock(&g_mtx);
+    auto it = g_icon_cache.find(tid);
+    std::string asset = it != g_icon_cache.end() ? it->second : "";
+    bool start = it == g_icon_cache.end();
+    if (start) g_icon_cache[tid] = "";
+    std::string token = g_token;
+    pthread_mutex_unlock(&g_mtx);
+    if (start) {
+        pthread_t th;
+        icon_job *job = new icon_job{tid, token};
+        if (pthread_create(&th, NULL, icon_thread, job) == 0) pthread_detach(th);
+        else delete job;
+    }
+    return asset;
+}
+
 /* Stream start request & server-update handshake */
 static int g_want_stream = 0;
 static int g_want_stop = 0;
@@ -252,6 +335,7 @@ static pthread_t g_stream_thr;
 static int g_stream_thr_running = 0;
 static std::atomic<int> g_stream_stop{0};
 static std::atomic<int> g_stream_force_kf{0};
+static std::atomic<int> g_no_game{0}; /* presence: no game in the foreground */
 static std::atomic<int> g_want_paused{-1}; /* -1 = no change, 0 = resume, 1 = pause */
 
 /* ---- Stream Media Pump Context ---- */
@@ -298,6 +382,10 @@ static void *video_pump_thread(void *arg) {
             usleep(1000);
             continue;
         }
+        /* The Home screen encodes as black frames instead of the privacy code, so
+         * drop frames and pause while presence sees no game running. */
+        int no_game = (n > 0 && g_no_game.load());
+        if (no_game) n = 0;
         if (n == 0) {
             /* Privacy-guarded / PS5 Home screen (0x8195000e): auto-pause after 500ms */
             uint64_t t_now = now_ms();
@@ -312,7 +400,7 @@ static void *video_pump_thread(void *arg) {
                 pthread_mutex_unlock(&g_mtx);
                 slog("[video] Home/privacy screen -> OP 22 STREAM_SET_PAUSED (paused=true)\n");
             }
-            usleep(33000);
+            if (!no_game) usleep(33000);
             continue;
         }
         if (n < 0) {
@@ -379,6 +467,11 @@ static void *audio_pump_thread(void *arg) {
 
     slog("[audio] pump started\n");
     while (!m->stop.load() && !g_stream_stop.load()) {
+        if (!stream_avcap_ensure_audio(m->cap)) {
+            /* No game yet (Home screen): retry every 2 s until one starts */
+            for (int i = 0; i < 20 && !m->stop.load() && !g_stream_stop.load(); i++) usleep(100000);
+            continue;
+        }
         int n = stream_avcap_read_audio_opus(m->cap, opus, sizeof(opus));
         if (n < 0) {
             slog("[audio] ReadAudio/Opus ended (%d)\n", n);
@@ -803,14 +896,56 @@ static void *stream_session_thread(void *arg) {
 }
 
 /* ---- Main Discord Gateway v10 Thread ---- */
+/* Finds the user's own voice state in d.guilds[].voice_states (READY or
+ * READY_SUPPLEMENTAL). Returns true and fills the IDs when found. */
+static bool find_self_voice(const json &d, const std::string &uid,
+                            std::string &gid, std::string &cid, std::string &vsid) {
+    if (uid.empty() || !d.contains("guilds") || !d["guilds"].is_array()) return false;
+    for (const auto &g : d["guilds"]) {
+        if (!g.is_object() || !g.contains("voice_states") || !g["voice_states"].is_array()) continue;
+        for (const auto &vs : g["voice_states"]) {
+            if (vs.value("user_id", "") == uid &&
+                vs.contains("channel_id") && vs["channel_id"].is_string()) {
+                gid = g.value("id", "");
+                cid = vs["channel_id"].get<std::string>();
+                vsid = vs.value("session_id", "");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Sleep up to ms, waking early on shutdown. */
+static void gw_sleep(uint64_t ms) {
+    for (uint64_t t = 0; t < ms && !g_quit.load(); t += 100) usleep(100000);
+}
+
+static uint64_t rand_ms(uint64_t lo, uint64_t hi) {
+    return lo + (uint64_t)random() % (hi - lo + 1);
+}
+
+/* Reconnects RESUME the existing session like the official clients, instead of
+ * opening a new session with IDENTIFY each time. A fresh IDENTIFY only happens
+ * at startup or when Discord says the session can't be resumed. */
 static void *main_gw_thread(void *arg) {
     (void)arg;
+    srandom((unsigned)now_ms());
+
+    std::string resume_host;      /* from READY.resume_gateway_url */
+    int64_t resume_seq = -1;
+    bool can_resume = false;
+    uint64_t backoff_ms = 1000;
 
     while (!g_quit.load()) {
-        slog("[gw] connecting to wss://gateway.discord.gg/?v=10&encoding=json\n");
-        stream_ws_t *ws = stream_ws_connect("gateway.discord.gg", 443, "/?v=10&encoding=json");
+        bool resuming = can_resume && !g_session_id.empty();
+        const char *host = resuming && !resume_host.empty() ? resume_host.c_str() : "gateway.discord.gg";
+        slog("[gw] %s wss://%s/?encoding=json&v=9\n", resuming ? "resuming via" : "connecting to", host);
+        stream_ws_t *ws = stream_ws_connect(host, 443, "/?encoding=json&v=9");
         if (!ws) {
-            sleep(3);
+            if (resuming) resume_host.clear(); /* fall back to the main gateway host */
+            gw_sleep(backoff_ms + rand_ms(0, 1000));
+            backoff_ms = backoff_ms * 2 > 60000 ? 60000 : backoff_ms * 2;
             continue;
         }
 
@@ -823,24 +958,37 @@ static void *main_gw_thread(void *arg) {
         uint64_t last_hb = now_ms();
         uint64_t last_ping = now_ms();
         uint64_t last_pres = 0;
-        int64_t last_seq = -1;
+        int64_t last_seq = resuming ? resume_seq : -1;
         int sent_identify = 0;
         int got_ready = 0;
+        bool hb_acked = true;
         std::string cur_game_tid = "\x01";
+        int64_t game_start_ms = 0;
+        uint16_t gw_close = 0;
+        uint64_t retry_ms = 0;        /* set by INVALID_SESSION: wait before reconnecting */
 
         while (!g_quit.load()) {
             uint64_t t = now_ms();
             if (sent_identify && t - last_hb >= hb_interval) {
+                if (!hb_acked) {
+                    /* No HEARTBEAT_ACK since the last beat: the connection is dead. */
+                    slog("[gw] heartbeat not acknowledged, reconnecting\n");
+                    break;
+                }
                 json hb = {{"op", 1}, {"d", last_seq >= 0 ? json(last_seq) : json(nullptr)}};
                 ws_send_json(ws, hb);
                 last_hb = t;
+                hb_acked = false;
             }
             if (got_ready && (last_pres == 0 || t - last_pres >= 5000)) {
                 last_pres = t;
                 char gtid[16] = {0}, gname[128] = {0};
                 presence_detect_game(gtid, sizeof(gtid), gname, sizeof(gname));
-                if (cur_game_tid != gtid) {
+                int icon_ready = g_pres_dirty.exchange(0);
+                if (cur_game_tid != gtid || icon_ready) {
+                    if (cur_game_tid != gtid) game_start_ms = stream_ws_utc_now_ms();
                     cur_game_tid = gtid;
+                    g_no_game.store(gtid[0] == 0);
                     pthread_mutex_lock(&g_mtx);
                     snprintf(g_st.game_title_id, sizeof(g_st.game_title_id), "%s", gtid);
                     snprintf(g_st.game_title, sizeof(g_st.game_title), "%s", gname);
@@ -848,12 +996,18 @@ static void *main_gw_thread(void *arg) {
 
                     json acts = json::array();
                     if (gname[0]) {
-                        acts.push_back({
+                        json act = {
                             {"name", std::string(gname)},
                             {"type", 0},
                             {"details", "Playing on PlayStation 5"},
-                            {"timestamps", {{"start", stream_ws_utc_now_ms()}}}
-                        });
+                            {"timestamps", {{"start", game_start_ms}}}
+                        };
+                        std::string icon = presence_icon(gtid);
+                        if (!icon.empty()) {
+                            act["application_id"] = DNG_PRESENCE_APP_ID;
+                            act["assets"] = {{"large_image", icon}, {"large_text", std::string(gname)}};
+                        }
+                        acts.push_back(act);
                     }
                     json pres = {
                         {"op", 3},
@@ -1079,6 +1233,7 @@ static void *main_gw_thread(void *arg) {
             int rr = stream_ws_recv(ws, 100, &op_ws, &buf, &len, &close_code);
             if (rr < 0) {
                 slog("[gw] Main WS closed (code=%u)\n", (unsigned)close_code);
+                gw_close = close_code;
                 break;
             }
             if (rr == 0) continue;
@@ -1093,22 +1248,45 @@ static void *main_gw_thread(void *arg) {
                     if (op == 10) { /* HELLO */
                         if (msg.contains("d") && msg["d"].contains("heartbeat_interval"))
                             hb_interval = (uint64_t)msg["d"]["heartbeat_interval"].get<double>();
-                        json ident = {
-                            {"op", 2},
-                            {"d", {
-                                {"token", g_token},
-                                {"capabilities", 16381},
-                                {"properties", {
-                                    {"os", "Windows"},
-                                    {"browser", "Discord Client"},
-                                    {"device", ""}
-                                }},
-                                {"compress", false}
-                            }}
-                        };
-                        ws_send_json(ws, ident);
+                        if (resuming) {
+                            json res = {
+                                {"op", 6},
+                                {"d", {{"token", g_token}, {"session_id", g_session_id}, {"seq", last_seq}}}
+                            };
+                            ws_send_json(ws, res);
+                        } else {
+                            /* Same shape as the web client's IDENTIFY. */
+                            json ident = {
+                                {"op", 2},
+                                {"d", {
+                                    {"token", g_token},
+                                    {"capabilities", DNG_IDENT_CAPABILITIES},
+                                    {"properties", json::parse(dng_ident_identify_props(), nullptr, false)},
+                                    {"client_state", {{"guild_versions", json::object()}}}
+                                }}
+                            };
+                            ws_send_json(ws, ident);
+                        }
                         sent_identify = 1;
-                        last_hb = now_ms();
+                        /* First heartbeat after interval * jitter, as the spec asks. */
+                        last_hb = now_ms() - rand_ms(0, hb_interval);
+                        hb_acked = true;
+                    } else if (op == 11) { /* HEARTBEAT_ACK */
+                        hb_acked = true;
+                    } else if (op == 1) { /* server asks for a heartbeat now */
+                        json hb = {{"op", 1}, {"d", last_seq >= 0 ? json(last_seq) : json(nullptr)}};
+                        ws_send_json(ws, hb);
+                    } else if (op == 7) { /* RECONNECT: resume on a new connection */
+                        slog("[gw] server requested reconnect\n");
+                        free(buf);
+                        break;
+                    } else if (op == 9) { /* INVALID_SESSION */
+                        bool resumable = msg.contains("d") && msg["d"].is_boolean() && msg["d"].get<bool>();
+                        slog("[gw] session invalidated (resumable=%d)\n", (int)resumable);
+                        if (!resumable) can_resume = false;
+                        retry_ms = rand_ms(1000, 5000);
+                        free(buf);
+                        break;
                     } else if (op == 0 && msg.contains("t") && msg["t"].is_string()) {
                         std::string evt = msg["t"].get<std::string>();
                         const json &d = msg["d"];
@@ -1119,21 +1297,7 @@ static void *main_gw_thread(void *arg) {
                             std::string sid = d.value("session_id", "");
 
                             std::string found_gid, found_cid, found_vsid;
-                            if (d.contains("guilds") && d["guilds"].is_array()) {
-                                for (const auto &g : d["guilds"]) {
-                                    if (!g.contains("voice_states") || !g["voice_states"].is_array()) continue;
-                                    for (const auto &vs : g["voice_states"]) {
-                                        if (vs.value("user_id", "") == uid &&
-                                            vs.contains("channel_id") && vs["channel_id"].is_string()) {
-                                            found_gid = g.value("id", "");
-                                            found_cid = vs["channel_id"].get<std::string>();
-                                            found_vsid = vs.value("session_id", "");
-                                            break;
-                                        }
-                                    }
-                                    if (!found_cid.empty()) break;
-                                }
-                            }
+                            find_self_voice(d, uid, found_gid, found_cid, found_vsid);
 
                             pthread_mutex_lock(&g_mtx);
                             g_session_id = sid;
@@ -1148,10 +1312,37 @@ static void *main_gw_thread(void *arg) {
                             pthread_mutex_unlock(&g_mtx);
                             got_ready = 1;
                             last_pres = 0;
+                            std::string rurl = d.value("resume_gateway_url", "");
+                            if (rurl.rfind("wss://", 0) == 0) rurl.erase(0, 6);
+                            while (!rurl.empty() && rurl.back() == '/') rurl.pop_back();
+                            resume_host = rurl;
+                            can_resume = true;
+                            backoff_ms = 1000;
                             log_redact_secret(uname.c_str());
                             log_redact_secret(uid.c_str());
                             log_redact_secret(sid.c_str());
                             slog("[gw] READY in_voice=%d\n", !found_cid.empty());
+                        } else if (evt == "READY_SUPPLEMENTAL") {
+                            /* With the web client's capabilities, guild voice states can
+                             * arrive here instead of in READY. */
+                            std::string gid, cid, vsid;
+                            pthread_mutex_lock(&g_mtx);
+                            std::string uid = g_st.user_id;
+                            pthread_mutex_unlock(&g_mtx);
+                            if (find_self_voice(d, uid, gid, cid, vsid)) {
+                                pthread_mutex_lock(&g_mtx);
+                                snprintf(g_st.guild_id, sizeof(g_st.guild_id), "%s", gid.c_str());
+                                snprintf(g_st.channel_id, sizeof(g_st.channel_id), "%s", cid.c_str());
+                                g_voice_session_id = vsid;
+                                g_st.in_voice = 1;
+                                pthread_mutex_unlock(&g_mtx);
+                                slog("[gw] READY_SUPPLEMENTAL in_voice=1\n");
+                            }
+                        } else if (evt == "RESUMED") {
+                            got_ready = 1;
+                            last_pres = 0;
+                            backoff_ms = 1000;
+                            slog("[gw] RESUMED\n");
                         } else if (evt == "VOICE_STATE_UPDATE") {
                             std::string uid = d.value("user_id", "");
                             std::string vsid = d.value("session_id", "");
@@ -1235,7 +1426,34 @@ static void *main_gw_thread(void *arg) {
         g_st.gw_connected = 0;
         pthread_mutex_unlock(&g_mtx);
         stream_ws_close(ws);
-        if (!g_quit.load()) sleep(3);
+
+        /* 4004 = Authentication failed: the token was revoked (e.g. the user logged
+         * out of the Discord session it came from). Retrying can never succeed, so
+         * ask for a fresh sign-in on the next launch instead. */
+        if (gw_close == 4004) {
+            int fd = open(REAUTH_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) close(fd);
+            pthread_mutex_lock(&g_mtx);
+            snprintf(g_st.last_error, sizeof(g_st.last_error),
+                     "Discord sign-in expired. Relaunch Discord NG to sign in again.");
+            pthread_mutex_unlock(&g_mtx);
+            slog("[gw] token rejected by Discord (4004) — sign-in required on next launch\n");
+            dng_notify("Discord NG: your Discord sign-in expired. Relaunch Discord NG to sign in again.");
+            break;
+        }
+        /* 4007 invalid seq, 4009 session timed out, 4010+ fatal: start a new session. */
+        if (gw_close == 4007 || gw_close == 4009 || gw_close >= 4010) can_resume = false;
+        resume_seq = last_seq;
+
+        if (g_quit.load()) break;
+        if (retry_ms) {
+            gw_sleep(retry_ms);
+        } else if (got_ready) {
+            gw_sleep(rand_ms(500, 1500)); /* a working session dropped: come back quickly */
+        } else {
+            gw_sleep(backoff_ms + rand_ms(0, 1000));
+            backoff_ms = backoff_ms * 2 > 60000 ? 60000 : backoff_ms * 2;
+        }
     }
     return NULL;
 }

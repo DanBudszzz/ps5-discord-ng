@@ -6,6 +6,7 @@
 #include "version.h"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -14,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static const char *state_str(stream_state_t s) {
@@ -49,7 +51,7 @@ static const char INDEX_HTML[] =
 ".btns{display:flex;gap:10px}"
 "button{flex:1;padding:12px;border:0;border-radius:8px;font-size:15px;font-weight:700;cursor:pointer}"
 ".b-go{background:#5865f2;color:#fff}.b-go:disabled{opacity:.45;cursor:not-allowed}"
-".b-stop{background:#da373c;color:#fff}.b-kf{background:#4e5058;color:#fff;flex:0.6;font-size:13px}"
+".b-stop{background:#da373c;color:#fff}"
 ".b-test{background:#23a559;color:#fff;flex:0.9;font-size:13px}"
 ".err{margin-top:12px;padding:10px;border-radius:8px;background:rgba(237,66,69,.15);color:#ff8a8d;font-size:13px;display:none}"
 "</style></head><body><div class='card'>"
@@ -74,7 +76,6 @@ static const char INDEX_HTML[] =
 "<div class='btns'>"
 "<button id='btnGo' class='b-go' onclick='startStream()'>Go Live</button>"
 "<button id='btnStop' class='b-stop' onclick='stopStream()'>Stop</button>"
-"<button class='b-kf' onclick='reqKf()'>Keyframe</button>"
 "<button class='b-test' onclick='runTest()'>Self-test</button>"
 "</div>"
 "<div id='test' class='sub' style='margin:14px 0 0'>Self-test: idle</div>"
@@ -82,6 +83,7 @@ static const char INDEX_HTML[] =
 "<div style='margin-top:16px;display:flex;justify-content:space-between;align-items:center;font-size:12px;color:#72767d'>"
 "<span>ps5-discord-ng " DNG_VERSION_FULL "</span>"
 "<a href='/api/log' style='color:#00a8fc;text-decoration:none'>Download discord-ng.log</a>"
+" · <a href='/api/hbc' style='color:#00a8fc;text-decoration:none'>HBC captures</a>"
 "</div>"
 "</div><script>"
 "async function refresh(){"
@@ -103,7 +105,6 @@ static const char INDEX_HTML[] =
 "const [w,h,f,b]=document.getElementById('preset').value.split('x');"
 "await fetch('/api/start?w='+w+'&h='+h+'&fps='+f+'&bps='+b,{method:'POST'});refresh();}"
 "async function stopStream(){await fetch('/api/stop',{method:'POST'});refresh();}"
-"async function reqKf(){await fetch('/api/keyframe',{method:'POST'});}"
 "async function runTest(){"
 "const [w,h,f,b]=document.getElementById('preset').value.split('x');"
 "const r=await fetch('/api/selftest?w='+w+'&h='+h+'&fps='+f+'&bps='+b,{method:'POST'});"
@@ -331,6 +332,47 @@ static void handle_client(int cfd) {
                 send_http(cfd, 404, "text/plain", "No self-test yet.\n", 19);
         } else {
             send_http(cfd, 404, "text/plain", "Not Found", 9);
+        }
+    } else if (strcmp(path, "/api/hbc") == 0) {
+        DIR *d = opendir("/data/discord-ng/hbc");
+        char js[2048];
+        size_t n = 0;
+        n += (size_t)snprintf(js + n, sizeof(js) - n,
+                              "{\"dir\":\"/data/discord-ng/hbc\",\"files\":[");
+        int first = 1;
+        struct dirent *e;
+        if (d) {
+            while ((e = readdir(d)) != NULL) {
+                size_t nl = strlen(e->d_name);
+                if (nl < 4 || strcmp(e->d_name + nl - 4, ".hbc") != 0) continue;
+                char fp[256];
+                struct stat st;
+                snprintf(fp, sizeof(fp), "/data/discord-ng/hbc/%s", e->d_name);
+                if (stat(fp, &st) != 0) continue;
+                if (n > sizeof(js) - 160) break;
+                n += (size_t)snprintf(js + n, sizeof(js) - n,
+                                      "%s{\"name\":\"%s\",\"size\":%ld}",
+                                      first ? "" : ",", e->d_name, (long)st.st_size);
+                first = 0;
+            }
+            closedir(d);
+        }
+        n += (size_t)snprintf(js + n, sizeof(js) - n, "]}");
+        send_http(cfd, 200, "application/json", js, n);
+    } else if (strncmp(path, "/api/hbc/file", 13) == 0) {
+        char name[96], fp[256];
+        parse_qstr(path, "name", name, sizeof(name));
+        int ok = name[0] != '\0' && strstr(name, "..") == NULL;
+        for (const char *p = name; ok && *p; p++)
+            if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') || *p == '.' || *p == '-' || *p == '_'))
+                ok = 0;
+        size_t nl = strlen(name);
+        if (!ok || nl < 4 || strcmp(name + nl - 4, ".hbc") != 0) {
+            send_http(cfd, 400, "text/plain", "bad file name\n", 14);
+        } else {
+            snprintf(fp, sizeof(fp), "/data/discord-ng/hbc/%s", name);
+            send_file(cfd, "application/octet-stream", fp);
         }
     } else if (strncmp(path, "/api/toggle", 11) == 0) {
         stream_status_t st;

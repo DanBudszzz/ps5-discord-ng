@@ -47,6 +47,7 @@
 #include "setup_http.h"
 #include "syslog_pump.h"
 #include "vault.h"
+#include "discord_ident.h"
 #include "stream_avcap.h"
 #include "stream_gw.h"
 #include "stream_http.h"
@@ -700,19 +701,6 @@ static int read_token_config(char *tok_out, size_t tok_cap, char *type_out, size
     return 0;
 }
 
-typedef struct dng_notify_req { char u[45]; char message[3075]; } dng_notify_req_t;
-extern int sceKernelSendNotificationRequest(int, dng_notify_req_t *, size_t, int);
-
-static void dng_notify(const char *fmt, ...) {
-    dng_notify_req_t req;
-    memset(&req, 0, sizeof(req));
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(req.message, sizeof(req.message), fmt, ap);
-    va_end(ap);
-    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-}
-
 /* ---- Single instance ------------------------------------------------------
  * The pid file holds "pid marker_addr m0 m1". A newer copy reads m0/m1 back from
  * the old pid at marker_addr before touching it: pids are reused across reboots,
@@ -1029,6 +1017,7 @@ int main(void) {
         stream_log_close();
         return 1;
     }
+    dng_ident_init(); /* before any Discord request, including QR sign-in */
 
     struct vault_creds creds;
     vault_zero(&creds);

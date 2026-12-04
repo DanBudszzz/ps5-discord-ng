@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #define AC_DST_CAP (12u * 1024u * 1024u) /* 12 MB RW buffer for dynamically rebuilt NPXS40036 */
 #define SKIP_MAX   16u
@@ -367,6 +368,57 @@ int hermes_ui_install(pid_t shell_pid, uintptr_t gadget,
     return 0;
 }
 
+/* ---- On-console HBC capture (support/debug) -----------------------------
+ * Keep the first few evaluated large bundles on disk so we can inspect a new
+ * firmware's real NPXS40036 even when the dynamic anchors do not match yet.
+ * Bounded so a long session cannot fill /data. */
+#define HBC_DUMP_DIR "/data/discord-ng/hbc"
+#define HBC_DUMP_MAX 8
+#define HBC_DUMP_CAP (24u * 1024u * 1024u)
+
+static void dump_hbc_once(const uint8_t *src, size_t len, const char *hstr) {
+    static unsigned dumped;
+    if (dumped >= HBC_DUMP_MAX || len > HBC_DUMP_CAP) return;
+    char path[128];
+    snprintf(path, sizeof(path), HBC_DUMP_DIR "/%s.hbc", hstr);
+    FILE *f = fopen(path, "rb");
+    if (f) { fclose(f); return; } /* same hash already captured */
+    mkdir(HBC_DUMP_DIR, 0777);
+    f = fopen(path, "wb");
+    if (!f) return;
+    size_t w = fwrite(src, 1, len, f);
+    fclose(f);
+    if (w != len) return;
+    dumped++;
+    slog("[hermes_ui] captured HBC %s (%zu B) -> %s\n", hstr, len, path);
+}
+
+/* Which known bundle markers does this HBC contain? Lets a support log identify
+ * an unrecognised 13.x bundle without shipping the whole file. */
+static void survey_hbc(const uint8_t *b, size_t n, char *out, size_t cap) {
+    static const char *const MARK[] = {
+        "RealTimeCommunicationCard", "exit-party-cta-button", "option-cta-button",
+        "VoiceChat", "voiceChat", "voice-chat", "channelId", "channelType",
+        "Discord", "discord", "GoLive", "go-live", "screen-share",
+        "rnps-action-cards",
+    };
+    size_t o = 0;
+    if (cap) out[0] = '\0';
+    for (size_t m = 0; m < sizeof(MARK) / sizeof(MARK[0]); m++) {
+        const char *s = MARK[m];
+        size_t sl = strlen(s);
+        int found = 0;
+        if (sl && n >= sl) {
+            for (size_t i = 0; i + sl <= n; i++) {
+                if (b[i] == (uint8_t)s[0] && memcmp(b + i, s, sl) == 0) { found = 1; break; }
+            }
+        }
+        if (!found) continue;
+        int k = snprintf(out + o, cap - o, "%s%s", o ? "|" : "", s);
+        if (k > 0 && (size_t)k < cap - o) o += (size_t)k;
+    }
+}
+
 static void add_skip_hash(pid_t shell_pid, fn_remote_read_t r_read, fn_remote_write_t r_write,
                           const uint8_t shash[20]) {
     uint32_t cnt = 0;
@@ -410,6 +462,9 @@ void hermes_ui_poll(pid_t shell_pid, fn_remote_read_t r_read, fn_remote_write_t 
                     uint8_t *patched = NULL;
                     size_t patched_len = 0;
                     char msg[160] = {0};
+                    char marks[192] = {0};
+                    survey_hbc(src, flen, marks, sizeof(marks));
+                    dump_hbc_once(src, flen, hstr);
                     int rc = hbc_patch_voice_chat(src, flen, &patched, &patched_len, msg, sizeof(msg));
                     if (rc == 1 && patched && patched_len <= AC_DST_CAP) {
                         int wr_ok = 1;
@@ -427,15 +482,15 @@ void hermes_ui_poll(pid_t shell_pid, fn_remote_read_t r_read, fn_remote_write_t 
                             r_write(shell_pid, g_cave_addr + CTX_DYN_DST_SZ, &dsz, 8);
                             r_write(shell_pid, g_cave_addr + CTX_DYN_BUILT, &one, 8);
                             reply = 2; /* READY */
-                            slog("[hermes_ui] DYNAMICALLY PATCHED NPXS40036 (hash=%s, src=%u, %s)\n",
-                                 hstr, flen, msg);
+                            slog("[hermes_ui] DYNAMICALLY PATCHED NPXS40036 (hash=%s, src=%u, %s, markers=%s)\n",
+                                 hstr, flen, msg, marks[0] ? marks : "none");
                         } else {
                             slog("[hermes_ui] FAIL write patched HBC to ac_dst (hash=%s)\n", hstr);
                         }
                     } else if (rc == 0) {
                         add_skip_hash(shell_pid, r_read, r_write, shash);
-                        slog("[hermes_ui] skipped non-AC HBC (hash=%s, len=%u, %s)\n",
-                             hstr, flen, msg);
+                        slog("[hermes_ui] skipped non-AC HBC (hash=%s, len=%u, %s, markers=%s)\n",
+                             hstr, flen, msg, marks[0] ? marks : "none");
                     } else {
                         add_skip_hash(shell_pid, r_read, r_write, shash);
                         slog("[hermes_ui] WARN: NPXS40036 dynamic patch failed (hash=%s, len=%u): %s\n",

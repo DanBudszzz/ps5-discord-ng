@@ -66,7 +66,7 @@ There is nothing else to install: `ps5-discord-ng.elf` patches `SceShellUI` and 
 | **13.20** | Verified | Verified | Verified on-console. |
 | **13.40** | Verified | Verified | Verified on-console. |
 | **13.42** | Offsets verified | Dynamic on-console HBC patcher | Ready for on-console testing. |
-| **13.60** | Verified | Dynamic on-console HBC patcher | Voice + 13.60 capture path verified on-console (decodable H.264, moving frames, non-silent Opus). Home-screen black video fixed (stream pauses until a game runs). Native Go Live UI still needs the on-console HBC patch to fire after a UI reload; `/api/hbc` now captures evaluated bundles for diagnosis. |
+| **13.60** | Verified | Dynamic on-console HBC patcher | Voice + Go Live verified on-console: Go Live button patched live, 1080p60 video at ~60 fps with 20 keyframes, audio at 0.02 peak. Home-screen black video fixed (stream pauses until a game runs). Video packetization fixed in `26.12.3d-beta` (13.60 emits ~68 slices per frame). |
 
 On any unsupported firmware, `ps5-discord-ng.elf` aborts cleanly without patching any process.
 
@@ -134,6 +134,7 @@ python3 scripts/e2e_live.py --host <ps5-ip> --preset 1080p60 --selftest --wait-v
 ### Viewers see a black screen
 - **On the PS5 Home screen** the hardware encoder keeps producing black frames instead of returning the privacy code, and `OpenAudio` fails with `0x81950008` until a game is running. Current builds drop those frames and send `STREAM_SET_PAUSED` (the viewer shows "paused", not a black stream), then resume with a fresh keyframe and open audio once presence sees a game. Start a game, then Go Live.
 - If the stream is black **in a game**, check the self-test in the web UI (`Self-test` → `PASS`). Frames are written to `/data/discord-ng/selftest/`; a PASS with a non-black `frame_2.h264` means capture/encode works and the problem is on the Discord viewer side (try another viewer or re-open the stream).
+- **Audio works but the picture is black, and self-test passes** — fixed in `26.12.3d-beta`. 13.60's encoder slices one macroblock row at a time (~68 NAL units per 1080p frame) and the RTP packetizer used to send only the first 32, which also truncated the DAVE trailing block so viewers could not decrypt the frame. The log now prints the layout once per session: `[rtp] H.264 frame carries 70 NAL units`. If that line is missing or the count is capped, the build is older than `26.12.3d-beta`.
 
 ### QR sign-in fails: `Error: Discord requested CAPTCHA (HTTP/1.1 400 Bad Request) - use manual token below.`
 - Discord occasionally triggers a CAPTCHA challenge on Remote Auth QR logins (especially on VPNs, new IPs, or repeated login attempts).
